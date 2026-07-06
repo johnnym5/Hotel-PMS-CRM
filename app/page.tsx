@@ -53,6 +53,7 @@ import {
   Eye,
   EyeOff,
   User as UserIcon,
+  Menu,
   X
 } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
@@ -169,6 +170,9 @@ export default function Home() {
   const [checkingRole, setCheckingRole] = useState(false);
   const [selectedGuestId, setSelectedGuestId] = useState<string | null>(null);
   const [authError, setAuthError] = useState<string | null>(null);
+
+  // State for Mobile Sidebar
+  const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
 
   // Authentication Page States
   const [isSignUp, setIsSignUp] = useState(false);
@@ -976,29 +980,60 @@ export default function Home() {
 
   // --- UNIFIED AUTHENTICATED LAYOUT WITH SIDEBAR AND ROLE-BASED VIEWS ---
   return (
-    <div className="flex h-screen bg-slate-50 overflow-hidden">
+    <div className="flex h-screen bg-slate-50 overflow-hidden relative">
+      {/* Mobile Sidebar Overlay */}
+      {isMobileSidebarOpen && (
+        <div 
+          className="fixed inset-0 bg-black/50 z-40 md:hidden"
+          onClick={() => setIsMobileSidebarOpen(false)}
+        />
+      )}
+
       {/* Sidebar Navigation */}
       <Sidebar 
         role={userRole}
         userName={user?.displayName || user?.email?.split("@")[0] || "User"}
         activeView={activeView}
-        setActiveView={setActiveView}
+        setActiveView={(view) => {
+          setActiveView(view);
+          setIsMobileSidebarOpen(false); // Close on mobile navigation
+        }}
         onSignOut={handleSignOut}
+        isMobileOpen={isMobileSidebarOpen}
+        onMobileClose={() => setIsMobileSidebarOpen(false)}
       />
 
       {/* Main Content Area */}
-      <main className="flex-1 overflow-y-auto relative">
-        <div className="absolute top-4 right-6 z-50">
+      <main className="flex-1 overflow-y-auto relative w-full flex flex-col">
+        {/* Mobile Header */}
+        <div className="md:hidden flex items-center justify-between p-4 bg-white border-b border-slate-200 sticky top-0 z-30 shrink-0">
+          <div className="flex items-center gap-2">
+            <button 
+              onClick={() => setIsMobileSidebarOpen(true)}
+              className="p-2 -ml-2 rounded-lg hover:bg-slate-100 text-slate-600"
+            >
+              <Menu className="w-5 h-5" />
+            </button>
+            <span className="font-bold text-slate-800 text-sm">Innsphere CRM</span>
+          </div>
           <NotificationBell userRole={userRole} currentUserId={user?.uid || null} />
         </div>
-        {/* Admin Dashboard View */}
+
+        <div className="absolute top-4 right-6 z-50 hidden md:block">
+          <NotificationBell userRole={userRole} currentUserId={user?.uid || null} />
+        </div>
+        
+        <div className="flex-1 overflow-x-hidden p-0 md:p-6 pb-20">
+          {/* Admin Dashboard View */}
         {userRole === "admin" && activeView === "admin_dashboard" && (
           <AdminCenter />
         )}
 
         {/* Admin Manage Staff View */}
         {userRole === "admin" && activeView === "staff_management" && (
-          <StaffManagement />
+          <div className="max-w-7xl w-full mx-auto p-4 md:p-0">
+            <StaffManagement />
+          </div>
         )}
 
         {/* Admin Manage Rooms View */}
@@ -1017,21 +1052,21 @@ export default function Home() {
 
         {/* Staff Housekeeping View */}
         {userRole === "staff" && activeView === "housekeeping" && (
-          <div className="p-6 max-w-7xl w-full mx-auto">
+          <div className="max-w-7xl w-full mx-auto p-4 md:p-0">
             <Housekeeping />
           </div>
         )}
 
         {/* Analytics & Reports View (Staff + Admin) */}
         {(userRole === "staff" || userRole === "admin") && activeView === "analytics" && (
-          <div className="p-6 max-w-7xl w-full mx-auto">
+          <div className="max-w-7xl w-full mx-auto p-4 md:p-0">
             <ReportsDashboard />
           </div>
         )}
 
         {/* Staff Cockpit Dashboard View */}
         {userRole === "staff" && activeView === "cockpit" && (
-          <div className="p-6 max-w-7xl w-full mx-auto space-y-6">
+          <div className="max-w-7xl w-full mx-auto space-y-6 p-4 md:p-0">
 
             {/* Shift Logbook - first thing staff sees */}
             <ShiftLogbook />
@@ -1159,7 +1194,7 @@ export default function Home() {
 
         {/* Staff Registry View */}
         {userRole === "staff" && activeView === "registry" && (
-          <div className="p-6 max-w-7xl w-full mx-auto">
+          <div className="max-w-7xl w-full mx-auto p-4 md:p-0">
             <GuestsList
               onSelectGuest={setSelectedGuestId}
               selectedGuestId={selectedGuestId}
@@ -1169,7 +1204,7 @@ export default function Home() {
 
         {/* Staff Timeline View */}
         {userRole === "staff" && activeView === "timeline" && (
-          <div className="p-6 max-w-7xl w-full mx-auto">
+          <div className="max-w-7xl w-full mx-auto p-4 md:p-0">
             <CalendarTimeline
               onSelectGuest={setSelectedGuestId}
             />
@@ -1188,6 +1223,7 @@ export default function Home() {
           />
         )}
         {activeView === "settings" && <Settings user={user} role={userRole} />}
+        </div>
       </main>
 
       {/* Real-time Toast Notifications */}
