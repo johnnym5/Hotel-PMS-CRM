@@ -41,9 +41,9 @@ Innsphere utilizes a **Unified Sidebar Layout** to ensure a consistent mental mo
 * **Staff Management:** Administrators can view registered staff accounts, revoke access, and configure the secret passcode required for new staff registration.
 * **System Configuration & Health:** Dedicated modules to monitor Firestore read/write operations, configure dynamic room availability, room types, and adjust base nightly rates or tax percentages.
 
-### 2. 🛎️ Staff Cockpit (Innkeepers & Management)
+### 2. 🛎️ Staff Hotel (Innkeepers & Management)
 *The operational hub for front-desk staff and innkeepers to manage day-to-end tasks.*
-* **Live Cockpit Dashboard:** A real-time metrics bar displaying:
+* **Live Hotel Dashboard:** A real-time metrics bar displaying:
   * *Total Bookings:* Historical and future reservation count.
   * *Active Guests:* Number of guests currently marked as "Checked In".
   * *Occupancy Rate:* A percentage calculating currently occupied rooms against total capacity.

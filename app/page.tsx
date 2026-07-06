@@ -10,7 +10,8 @@ import {
   signInWithEmailAndPassword,
   createUserWithEmailAndPassword,
   signInAnonymously,
-  updateProfile
+  updateProfile,
+  sendPasswordResetEmail
 } from "firebase/auth";
 import { 
   collection, 
@@ -19,6 +20,7 @@ import {
   onSnapshot,
   doc,
   getDoc,
+  getDocs,
   setDoc,
   serverTimestamp
 } from "firebase/firestore";
@@ -58,7 +60,7 @@ import {
 } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
 
-const STAFF_PASSCODES = ["STAFF123", "INNKEEPER", "STAFF2026", "ADMIN"];
+// Staff accounts are created exclusively by Admins via StaffManagement.
 
 export interface Room {
   id: string;
@@ -101,6 +103,21 @@ const ensureLocalSeedData = (staffUid: string) => {
       }
     ];
     localStorage.setItem("innsphere_sandbox_guests", JSON.stringify(defaultGuests));
+  }
+
+  // Seed sandbox staff with usernames
+  if (!localStorage.getItem("innsphere_sandbox_staff")) {
+    const defaultStaff = [
+      {
+        uid: "sandbox_staff_id",
+        email: "demo_staff@innsphere.com",
+        role: "staff",
+        displayName: "Demo Staff Operator",
+        username: "demostaff",
+        permissions: ["manage_bookings", "manage_guests", "housekeeping"],
+      },
+    ];
+    localStorage.setItem("innsphere_sandbox_staff", JSON.stringify(defaultStaff));
   }
 
   if (!localStorage.getItem("innsphere_sandbox_bookings")) {
@@ -176,11 +193,14 @@ export default function Home() {
 
   // Authentication Page States
   const [isSignUp, setIsSignUp] = useState(false);
-  const [authRole, setAuthRole] = useState<"staff" | "client">("client");
+  const [isForgotPassword, setIsForgotPassword] = useState(false);
   const [email, setEmail] = useState("");
+  const [loginInput, setLoginInput] = useState(""); // email or username
   const [password, setPassword] = useState("");
   const [fullName, setFullName] = useState("");
-  const [staffCode, setStaffCode] = useState("");
+  const [username, setUsername] = useState("");
+  const [resetEmail, setResetEmail] = useState("");
+  const [resetSent, setResetSent] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [isAnonymousLogin, setIsAnonymousLogin] = useState(false);
@@ -257,7 +277,7 @@ export default function Home() {
             
             // Set activeView based on role
             if (finalRole === "staff") {
-              setActiveView("cockpit");
+              setActiveView("Hotel");
             } else if (finalRole === "client") {
               setActiveView("book");
             }
@@ -475,7 +495,7 @@ export default function Home() {
         
         // Set activeView based on role
         if (finalRole === "staff") {
-          setActiveView("cockpit");
+          setActiveView("Hotel");
         } else if (finalRole === "client") {
           setActiveView("book");
         }
@@ -541,19 +561,28 @@ export default function Home() {
     }
   };
 
-  // Handle Email Registration & Authentication
+  // Handle Forgot Password
+  const handleForgotPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError(null);
+    setSubmitting(true);
+    try {
+      await sendPasswordResetEmail(auth, resetEmail);
+      setResetSent(true);
+    } catch (err: any) {
+      setAuthError(err.message || "Failed to send reset email.");
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  // Handle Email Registration & Authentication (Client Sign-Up only)
   const handleEmailAuth = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError(null);
     setSubmitting(true);
 
-    if (!email || !password) {
-      setAuthError("Please provide an email and password.");
-      setSubmitting(false);
-      return;
-    }
-
-    if (password.length < 6) {
+    if (!password || password.length < 6) {
       setAuthError("Password must be at least 6 characters long.");
       setSubmitting(false);
       return;
@@ -561,76 +590,77 @@ export default function Home() {
 
     try {
       if (isSignUp) {
-        // Validate Staff Secret Code if role is staff
-        if (authRole === "staff") {
-          const upperCode = staffCode.trim().toUpperCase();
-          if (!STAFF_PASSCODES.includes(upperCode)) {
-            setAuthError("Invalid Secret Staff Access Code. Hint: Use STAFF123 to register as Staff.");
-            setSubmitting(false);
-            return;
-          }
+        // Sign-Up is CLIENTS ONLY
+        if (!email || !fullName || !username) {
+          setAuthError("Please fill in all required fields.");
+          setSubmitting(false);
+          return;
         }
 
-        // Register new user
+        // Check username uniqueness
+        const usernameQuery = query(collection(db, "users"), where("username", "==", username.toLowerCase()));
+        const usernameSnap = await getDocs(usernameQuery);
+        if (!usernameSnap.empty) {
+          setAuthError("That username is already taken. Please choose another.");
+          setSubmitting(false);
+          return;
+        }
+
+        // Register new client
         const result = await createUserWithEmailAndPassword(auth, email, password);
-        
-        // Update user profile with display name
-        if (fullName) {
-          await updateProfile(result.user, { displayName: fullName });
-        }
+        if (fullName) await updateProfile(result.user, { displayName: fullName });
 
-        // CRITICAL ADMIN LOGIC: Check if email and password match admin credentials
-        let finalRole: "staff" | "client" | "admin" = authRole as "staff" | "client";
-        if (email === "jegbase@gmail.com" && password === "Admins") {
-          finalRole = "admin";
-          setActiveView("admin_dashboard");
-        } else {
-          // Set activeView based on role
-          if (finalRole === "staff") {
-            setActiveView("cockpit");
-          } else if (finalRole === "client") {
-            setActiveView("book");
-          }
-        }
-
-        // Save User Role to Database BEFORE triggering Auth observer
         const userDocRef = doc(db, "users", result.user.uid);
         await setDoc(userDocRef, {
           uid: result.user.uid,
           email: email,
-          role: finalRole,
+          username: username.toLowerCase(),
+          displayName: fullName,
+          role: "client",
           createdAt: serverTimestamp()
         });
 
-        // If client, auto-create a Guest document with ID = result.user.uid so booking rules pass
-        if (finalRole === "client") {
-          const guestDocRef = doc(db, "guests", result.user.uid);
-          await setDoc(guestDocRef, {
-            name: fullName || email.split("@")[0],
-            email: email,
-            phone: "",
-            notes: "Self-registered guest",
-            ownerId: result.user.uid,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp()
-          });
+        const guestDocRef = doc(db, "guests", result.user.uid);
+        await setDoc(guestDocRef, {
+          name: fullName,
+          email: email,
+          phone: "",
+          notes: "Self-registered guest",
+          ownerId: result.user.uid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp()
+        });
+
+        setUserRole("client");
+        setActiveView("book");
+      } else {
+        // LOGIN — accept email OR username
+        let resolvedEmail = loginInput.trim();
+
+        if (!resolvedEmail.includes("@")) {
+          // Look up by username
+          const q = query(collection(db, "users"), where("username", "==", resolvedEmail.toLowerCase()));
+          const snap = await getDocs(q);
+          if (snap.empty) {
+            setAuthError("No account found with that username.");
+            setSubmitting(false);
+            return;
+          }
+          resolvedEmail = snap.docs[0].data().email;
         }
 
-        setUserRole(finalRole);
-      } else {
-        // Log In existing user
-        await signInWithEmailAndPassword(auth, email, password);
+        await signInWithEmailAndPassword(auth, resolvedEmail, password);
       }
     } catch (err: any) {
       console.error(err);
       if (err.code === "auth/email-already-in-use") {
         setAuthError("This email address is already registered. Try logging in instead.");
       } else if (err.code === "auth/invalid-credential" || err.code === "auth/wrong-password" || err.code === "auth/user-not-found") {
-        setAuthError("Incorrect email or password. Please verify your credentials.");
+        setAuthError("Incorrect credentials. Please verify your email/username and password.");
       } else if (err.code === "auth/operation-not-allowed") {
-        setAuthError("Email & Password Sign-In is disabled in your Firebase console. Please use Google Sign-In, or click 'Demo Staff' or 'Demo Client' below to instantly enter Local Sandbox Mode.");
+        setAuthError("Email & Password Sign-In is disabled. Use Demo Sandbox below.");
       } else if (err.code === "auth/network-request-failed") {
-        setAuthError("A network request failed. Connection attempts to Firebase are often blocked by browsers inside sandboxed preview iframes. Please try opening the app in a new tab, or click 'Demo Staff' or 'Demo Client' below to instantly enter the fully local Sandbox Mode!");
+        setAuthError("Network request failed. Try the Sandbox demo buttons below.");
       } else {
         setAuthError(err.message || "Authentication failed. Please try again.");
       }
@@ -655,7 +685,7 @@ export default function Home() {
 
       // Set activeView based on role
       if (role === "staff") {
-        setActiveView("cockpit");
+        setActiveView("Hotel");
       } else if (role === "client") {
         setActiveView("book");
       }
@@ -692,7 +722,7 @@ export default function Home() {
       <div className="min-h-screen flex items-center justify-center bg-slate-50" id="auth-loading-screen">
         <div className="text-center space-y-4">
           <div className="w-10 h-10 border-4 border-indigo-600 border-t-transparent rounded-full animate-spin mx-auto"></div>
-          <p className="text-xs font-semibold text-slate-500 uppercase tracking-wider">Configuring Session & Role...</p>
+          <p className="text-xs font-semibold text-slate-500 uppercase tracking-wider">Loading... Please wait.</p>
         </div>
       </div>
     );
@@ -701,278 +731,300 @@ export default function Home() {
   // --- UNAUTHENTICATED LOGIN / SIGN UP FLOW ---
   if (!user || !userRole) {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-slate-50 p-6" id="login-screen">
+      <div className="min-h-screen flex items-center justify-center bg-gradient-to-br from-slate-50 via-indigo-50/30 to-slate-100 p-4" id="login-screen">
         <motion.div
-          initial={{ opacity: 0, y: 15 }}
+          initial={{ opacity: 0, y: 20 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ duration: 0.4 }}
-          className="max-w-md w-full bg-white rounded-3xl shadow-xl border border-slate-100 p-8 space-y-6 relative overflow-hidden"
+          className="max-w-md w-full bg-white rounded-3xl shadow-2xl shadow-slate-200/60 border border-slate-100 overflow-hidden"
         >
-          {/* Top Decorative gradient bar */}
-          <div className="absolute top-0 left-0 right-0 h-2 bg-gradient-to-r from-indigo-500 via-purple-500 to-pink-500" />
-          
-          <div className="text-center space-y-2">
-            <div className="w-12 h-12 bg-indigo-50 text-indigo-600 rounded-2xl flex items-center justify-center font-bold text-lg mx-auto shadow-sm">
-              <Compass className="w-6 h-6 animate-pulse" />
-            </div>
-            <h1 className="text-2xl font-bold tracking-tight text-slate-900 font-display">Innsphere</h1>
-            <p className="text-xs text-slate-400 font-medium">Boutique Getaway, Reservation, & Cockpit Dashboard</p>
-          </div>
+          {/* Gradient bar */}
+          <div className="h-1.5 bg-gradient-to-r from-indigo-500 via-purple-500 to-pink-500" />
 
-          {authError && (
-            <div className="p-4 bg-red-50 border border-red-100 rounded-2xl flex flex-col gap-3 text-xs text-red-600 font-medium">
-              <div className="flex items-start gap-3">
-                <ShieldAlert className="w-5 h-5 text-red-500 flex-shrink-0" />
-                <span>{authError}</span>
+          <div className="p-8 space-y-5">
+            {/* Brand */}
+            <div className="text-center space-y-2">
+              <div className="w-12 h-12 bg-gradient-to-br from-indigo-500 to-purple-600 text-white rounded-2xl flex items-center justify-center mx-auto shadow-lg shadow-indigo-200">
+                <Compass className="w-6 h-6" />
               </div>
-              {authError.includes("Sandbox Mode") && (
-                <div className="mt-1 pt-2 border-t border-red-200/50 flex flex-col sm:flex-row gap-2">
-                  <button
-                    onClick={() => handleDemoBypass("staff")}
-                    className="flex-1 py-2 px-3 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-xl text-[10px] uppercase tracking-wide transition-all text-center"
-                  >
-                    Enter Demo Staff Mode
-                  </button>
-                  <button
-                    onClick={() => handleDemoBypass("client")}
-                    className="flex-1 py-2 px-3 bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 font-bold rounded-xl text-[10px] uppercase tracking-wide transition-all text-center"
-                  >
-                    Enter Demo Client Mode
-                  </button>
-                </div>
-              )}
+              <h1 className="text-2xl font-extrabold tracking-tight text-slate-900">Innsphere</h1>
+              <p className="text-xs text-slate-400 font-medium">Boutique Getaway · Reservation & Hotel Dashboard</p>
             </div>
-          )}
 
-          {/* Toggle between Sign In / Sign Up */}
-          {!isAnonymousLogin && (
-            <div className="flex bg-slate-100 p-1 rounded-xl">
-              <button
-                onClick={() => { setIsSignUp(false); setAuthError(null); }}
-                className={`flex-1 py-2 text-xs font-bold rounded-lg transition-all ${
-                  !isSignUp ? "bg-white text-slate-800 shadow-sm" : "text-slate-500 hover:text-slate-800"
-                }`}
-              >
-                Sign In
-              </button>
-              <button
-                onClick={() => { setIsSignUp(true); setAuthError(null); }}
-                className={`flex-1 py-2 text-xs font-bold rounded-lg transition-all ${
-                  isSignUp ? "bg-white text-slate-800 shadow-sm" : "text-slate-500 hover:text-slate-800"
-                }`}
-              >
-                Create Account
-              </button>
-            </div>
-          )}
-
-          {!isAnonymousLogin && (
-            <form onSubmit={handleEmailAuth} className="space-y-4">
-              
-              {/* If Sign Up, let them choose role and type name */}
-            {isSignUp && (
-              <div className="space-y-4 border-b border-slate-100 pb-4">
-                <div className="space-y-2">
-                  <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Account Role Type</label>
-                  <div className="grid grid-cols-2 gap-3">
-                    <button
-                      type="button"
-                      onClick={() => setAuthRole("client")}
-                      className={`p-3 rounded-xl border text-xs font-bold flex flex-col items-center gap-1 transition-all ${
-                        authRole === "client" 
-                          ? "border-indigo-500 bg-indigo-50/50 text-indigo-600" 
-                          : "border-slate-100 text-slate-500 hover:bg-slate-50"
-                      }`}
-                    >
-                      <UserIcon className="w-4 h-4" />
-                      Client Guest
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setAuthRole("staff")}
-                      className={`p-3 rounded-xl border text-xs font-bold flex flex-col items-center gap-1 transition-all ${
-                        authRole === "staff" 
-                          ? "border-indigo-500 bg-indigo-50/50 text-indigo-600" 
-                          : "border-slate-100 text-slate-500 hover:bg-slate-50"
-                      }`}
-                    >
-                      <Key className="w-4 h-4" />
-                      Staff Operator
-                    </button>
+            {/* Error */}
+            <AnimatePresence>
+              {authError && (
+                <motion.div
+                  initial={{ opacity: 0, y: -8 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0 }}
+                  className="p-3.5 bg-red-50 border border-red-200 rounded-2xl flex flex-col gap-3 text-xs text-red-600 font-medium"
+                >
+                  <div className="flex items-start gap-2">
+                    <ShieldAlert className="w-4 h-4 text-red-500 flex-shrink-0 mt-0.5" />
+                    <span>{authError}</span>
                   </div>
-                </div>
+                  {authError.toLowerCase().includes("sandbox") && (
+                    <div className="flex gap-2 pt-1 border-t border-red-200/60">
+                      <button onClick={() => handleDemoBypass("staff")} className="flex-1 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-lg text-[10px] uppercase tracking-wide transition-all">
+                        Demo Staff
+                      </button>
+                      <button onClick={() => handleDemoBypass("client")} className="flex-1 py-1.5 bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 font-bold rounded-lg text-[10px] uppercase tracking-wide transition-all">
+                        Demo Client
+                      </button>
+                    </div>
+                  )}
+                </motion.div>
+              )}
+            </AnimatePresence>
 
+            {/* ── FORGOT PASSWORD VIEW ── */}
+            {isForgotPassword ? (
+              <AnimatePresence mode="wait">
+                {resetSent ? (
+                  <motion.div key="reset-sent" initial={{ opacity: 0 }} animate={{ opacity: 1 }} className="text-center space-y-4 py-4">
+                    <div className="w-14 h-14 bg-emerald-50 rounded-full flex items-center justify-center mx-auto">
+                      <CheckCircle2 className="w-7 h-7 text-emerald-500" />
+                    </div>
+                    <div>
+                      <p className="font-bold text-slate-800">Check your inbox!</p>
+                      <p className="text-xs text-slate-500 mt-1">A password reset link was sent to <strong>{resetEmail}</strong>.</p>
+                    </div>
+                    <button
+                      onClick={() => { setIsForgotPassword(false); setResetSent(false); setResetEmail(""); setAuthError(null); }}
+                      className="text-xs font-bold text-indigo-600 hover:underline"
+                    >
+                      Back to Sign In
+                    </button>
+                  </motion.div>
+                ) : (
+                  <motion.form key="reset-form" initial={{ opacity: 0 }} animate={{ opacity: 1 }} onSubmit={handleForgotPassword} className="space-y-4">
+                    <div>
+                      <p className="text-sm font-bold text-slate-800 mb-1">Reset your password</p>
+                      <p className="text-xs text-slate-500">Enter your account email and we&apos;ll send a reset link.</p>
+                    </div>
+                    <div className="space-y-1.5">
+                      <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Email Address</label>
+                      <input
+                        type="email"
+                        placeholder="you@example.com"
+                        value={resetEmail}
+                        onChange={(e) => setResetEmail(e.target.value)}
+                        className="w-full px-3 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500 text-slate-800"
+                        required
+                      />
+                    </div>
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        onClick={() => { setIsForgotPassword(false); setAuthError(null); }}
+                        className="flex-1 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-600 text-xs font-bold uppercase tracking-wider rounded-xl transition-colors"
+                      >
+                        Back
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={submitting}
+                        className="flex-1 py-2.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white text-xs font-bold uppercase tracking-wider rounded-xl transition-colors flex items-center justify-center gap-2"
+                      >
+                        {submitting ? <div className="w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full animate-spin" /> : "Send Reset Link"}
+                      </button>
+                    </div>
+                  </motion.form>
+                )}
+              </AnimatePresence>
+            ) : isAnonymousLogin ? (
+              /* ── ANONYMOUS GUEST VIEW ── */
+              <form onSubmit={handleAnonymousLogin} className="space-y-4">
                 <div className="space-y-1.5">
                   <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Full Name</label>
                   <input
                     type="text"
-                    placeholder="Enter your name"
+                    placeholder="Enter your full name"
                     value={fullName}
                     onChange={(e) => setFullName(e.target.value)}
-                    className="w-full px-3 py-2.5 bg-slate-50 border border-slate-100 rounded-xl text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:bg-white text-slate-800"
-                    required={isSignUp}
+                    className="w-full px-3 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500 text-slate-800"
+                    required
                   />
+                  <p className="text-[9px] text-slate-400">We need your name to identify your booking.</p>
+                </div>
+                <div className="flex gap-2">
+                  <button type="button" onClick={() => setIsAnonymousLogin(false)} disabled={submitting} className="py-2.5 px-4 bg-slate-100 hover:bg-slate-200 text-slate-600 text-xs font-bold uppercase tracking-wider rounded-xl transition-colors">
+                    Back
+                  </button>
+                  <button type="submit" disabled={submitting} className="flex-1 py-2.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white text-xs font-bold uppercase tracking-wider rounded-xl transition-colors flex items-center justify-center gap-2">
+                    {submitting ? "Processing..." : "Start Booking"}
+                  </button>
+                </div>
+              </form>
+            ) : (
+              /* ── MAIN LOGIN / SIGNUP VIEW ── */
+              <>
+                {/* Tab toggle */}
+                <div className="flex bg-slate-100 p-1 rounded-xl">
+                  <button
+                    onClick={() => { setIsSignUp(false); setAuthError(null); }}
+                    className={`flex-1 py-2 text-xs font-bold rounded-lg transition-all ${!isSignUp ? "bg-white text-slate-800 shadow-sm" : "text-slate-500 hover:text-slate-700"}`}
+                  >
+                    Sign In
+                  </button>
+                  <button
+                    onClick={() => { setIsSignUp(true); setAuthError(null); }}
+                    className={`flex-1 py-2 text-xs font-bold rounded-lg transition-all ${isSignUp ? "bg-white text-slate-800 shadow-sm" : "text-slate-500 hover:text-slate-700"}`}
+                  >
+                    Create Account
+                  </button>
                 </div>
 
-                {authRole === "staff" && (
-                  <div className="space-y-1.5 bg-indigo-50/40 p-3 rounded-xl border border-indigo-100">
-                    <label className="text-[10px] font-bold text-slate-500 uppercase tracking-wider flex items-center gap-1.5">
-                      <Sparkles className="w-3.5 h-3.5 text-indigo-500" />
-                      Secret Staff Passcode
-                    </label>
-                    <input
-                      type="text"
-                      placeholder="e.g. STAFF123"
-                      value={staffCode}
-                      onChange={(e) => setStaffCode(e.target.value)}
-                      className="w-full px-3 py-2 bg-white border border-indigo-200 rounded-lg text-xs font-semibold focus:outline-none focus:ring-2 focus:ring-indigo-500 text-slate-800 uppercase"
-                      required={isSignUp && authRole === "staff"}
-                    />
-                    <p className="text-[9px] text-indigo-500/80 font-medium mt-1">Operator code is required for database access. Try <strong>STAFF123</strong>.</p>
+                {isSignUp && (
+                  <div className="flex items-center gap-2 bg-indigo-50 border border-indigo-100 rounded-xl px-3 py-2">
+                    <Sparkles className="w-3.5 h-3.5 text-indigo-400 flex-shrink-0" />
+                    <p className="text-[10px] text-indigo-600 font-medium">
+                      Sign-up is for <strong>hotel guests</strong> only. Staff accounts are created by the Admin.
+                    </p>
                   </div>
                 )}
-              </div>
+
+                <form onSubmit={handleEmailAuth} className="space-y-3.5">
+                  {/* Sign-Up extras */}
+                  {isSignUp && (
+                    <>
+                      <div className="space-y-1.5">
+                        <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Full Name</label>
+                        <input
+                          type="text"
+                          placeholder="Your full name"
+                          value={fullName}
+                          onChange={(e) => setFullName(e.target.value)}
+                          className="w-full px-3 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500 text-slate-800"
+                          required
+                        />
+                      </div>
+                      <div className="space-y-1.5">
+                        <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Username</label>
+                        <div className="relative">
+                          <span className="absolute left-3 top-3 text-slate-400 text-xs font-bold">@</span>
+                          <input
+                            type="text"
+                            placeholder="yourhandle"
+                            value={username}
+                            onChange={(e) => setUsername(e.target.value.toLowerCase().replace(/\s/g, ""))}
+                            className="w-full pl-7 pr-3 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-medium font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500 text-slate-800"
+                            required
+                          />
+                        </div>
+                      </div>
+                    </>
+                  )}
+
+                  {/* Email or Username (login only) / Email (signup) */}
+                  <div className="space-y-1.5">
+                    <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">
+                      {isSignUp ? "Email Address" : "Email or Username"}
+                    </label>
+                    <input
+                      type={isSignUp ? "email" : "text"}
+                      placeholder={isSignUp ? "you@example.com" : "you@example.com or @username"}
+                      value={isSignUp ? email : loginInput}
+                      onChange={(e) => isSignUp ? setEmail(e.target.value) : setLoginInput(e.target.value)}
+                      className="w-full px-3 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500 text-slate-800"
+                      required
+                    />
+                  </div>
+
+                  {/* Password */}
+                  <div className="space-y-1.5">
+                    <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider flex justify-between items-center">
+                      <span>Password</span>
+                      {!isSignUp && (
+                        <button
+                          type="button"
+                          onClick={() => { setIsForgotPassword(true); setAuthError(null); }}
+                          className="text-[9px] text-indigo-500 hover:text-indigo-700 font-semibold transition-colors"
+                        >
+                          Forgot password?
+                        </button>
+                      )}
+                    </label>
+                    <div className="relative">
+                      <input
+                        type={showPassword ? "text" : "password"}
+                        placeholder="••••••••"
+                        value={password}
+                        onChange={(e) => setPassword(e.target.value)}
+                        className="w-full px-3 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500 pr-10 text-slate-800"
+                        required
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowPassword(!showPassword)}
+                        className="absolute right-3 top-3 text-slate-400 hover:text-slate-600 transition-colors"
+                      >
+                        {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={submitting}
+                    className="w-full py-3 bg-indigo-600 hover:bg-indigo-700 disabled:bg-indigo-400 text-white text-xs font-bold uppercase tracking-wider rounded-xl transition-all shadow-md shadow-indigo-100 flex items-center justify-center gap-2"
+                  >
+                    {submitting ? (
+                      <><div className="w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full animate-spin" /> Authenticating...</>
+                    ) : (
+                      <><LogIn className="w-3.5 h-3.5" /> {isSignUp ? "Create My Account" : "Sign In"}</>
+                    )}
+                  </button>
+                </form>
+              </>
             )}
 
-            {/* Email Address */}
-            <div className="space-y-1.5">
-              <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Email Address</label>
-              <input
-                type="email"
-                placeholder="you@example.com"
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                className="w-full px-3 py-2.5 bg-slate-50 border border-slate-100 rounded-xl text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:bg-white text-slate-800"
-                required
-              />
-            </div>
+            {/* Divider */}
+            {!isForgotPassword && !isAnonymousLogin && (
+              <>
+                <div className="relative flex items-center gap-3">
+                  <div className="flex-1 h-px bg-slate-100" />
+                  <span className="text-[9px] text-slate-400 font-bold uppercase tracking-wider">Quick Demoplay</span>
+                  <div className="flex-1 h-px bg-slate-100" />
+                </div>
 
-            {/* Password */}
-            <div className="space-y-1.5">
-              <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider flex justify-between">
-                <span>Password</span>
-                {!isSignUp && <span className="text-[9px] text-indigo-500 font-semibold cursor-pointer">Forgot?</span>}
-              </label>
-              <div className="relative">
-                <input
-                  type={showPassword ? "text" : "password"}
-                  placeholder="••••••••"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  className="w-full px-3 py-2.5 bg-slate-50 border border-slate-100 rounded-xl text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:bg-white pr-10 text-slate-800"
-                  required
-                />
-                <button
-                  type="button"
-                  onClick={() => setShowPassword(!showPassword)}
-                  className="absolute right-3 top-3 text-slate-400 hover:text-slate-600"
-                >
-                  {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                </button>
-              </div>
-            </div>
+                <div className="grid grid-cols-2 gap-3" id="quick-demoplay-bypass">
+                  <button
+                    onClick={() => handleDemoBypass("staff")}
+                    disabled={submitting}
+                    className="py-2.5 px-3 bg-slate-50 hover:bg-indigo-50 border border-slate-100 hover:border-indigo-200 text-slate-600 hover:text-indigo-600 rounded-xl text-[10px] font-bold uppercase tracking-wide transition-all flex items-center justify-center gap-1.5"
+                  >
+                    <Key className="w-3.5 h-3.5" /> Demo Staff
+                  </button>
+                  <button
+                    onClick={() => handleDemoBypass("client")}
+                    disabled={submitting}
+                    className="py-2.5 px-3 bg-slate-50 hover:bg-indigo-50 border border-slate-100 hover:border-indigo-200 text-slate-600 hover:text-indigo-600 rounded-xl text-[10px] font-bold uppercase tracking-wide transition-all flex items-center justify-center gap-1.5"
+                  >
+                    <UserIcon className="w-3.5 h-3.5" /> Demo Client
+                  </button>
+                </div>
 
-            <button
-              type="submit"
-              disabled={submitting}
-              className="w-full py-3 bg-indigo-600 hover:bg-indigo-700 disabled:bg-indigo-400 text-white text-xs font-bold uppercase tracking-wider rounded-xl transition-all shadow-md shadow-indigo-100 flex items-center justify-center gap-2"
-            >
-              {submitting ? (
-                <>
-                  <div className="w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full animate-spin"></div>
-                  Authenticating...
-                </>
-              ) : (
-                <>
-                  <LogIn className="w-3.5 h-3.5" />
-                  {isSignUp ? "Create My Account" : "Sign In to Cockpit"}
-                </>
-              )}
-            </button>
-            </form>
-          )}
-
-          {isAnonymousLogin && (
-            <form onSubmit={handleAnonymousLogin} className="space-y-4">
-              <div className="space-y-1.5">
-                <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Full Name</label>
-                <input
-                  type="text"
-                  placeholder="Enter your full name"
-                  value={fullName}
-                  onChange={(e) => setFullName(e.target.value)}
-                  className="w-full px-3 py-2.5 bg-slate-50 border border-slate-100 rounded-xl text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:bg-white text-slate-800"
-                  required
-                />
-                <p className="text-[9px] text-slate-400 mt-1">We need your name to identify your booking.</p>
-              </div>
-
-              <div className="flex gap-2">
-                <button
-                  type="button"
-                  onClick={() => setIsAnonymousLogin(false)}
-                  disabled={submitting}
-                  className="py-3 px-4 bg-slate-100 hover:bg-slate-200 text-slate-600 text-xs font-bold uppercase tracking-wider rounded-xl transition-all"
-                >
-                  Back
-                </button>
-                <button
-                  type="submit"
-                  disabled={submitting}
-                  className="flex-1 py-3 bg-indigo-600 hover:bg-indigo-700 disabled:bg-indigo-400 text-white text-xs font-bold uppercase tracking-wider rounded-xl transition-all shadow-md shadow-indigo-100 flex items-center justify-center gap-2"
-                >
-                  {submitting ? "Processing..." : "Start Booking"}
-                </button>
-              </div>
-            </form>
-          )}
-
-          {/* Divider */}
-          <div className="relative flex py-1 items-center">
-            <div className="flex-grow border-t border-slate-100"></div>
-            <span className="flex-shrink mx-4 text-[9px] text-slate-400 font-bold uppercase tracking-wider">Quick Demoplay</span>
-            <div className="flex-grow border-t border-slate-100"></div>
+                <div className="flex flex-col gap-2">
+                  <button
+                    onClick={handleGoogleSignIn}
+                    disabled={submitting}
+                    className="w-full py-2 bg-white border border-slate-200 hover:bg-slate-50 text-slate-600 text-[10px] font-bold uppercase tracking-wide rounded-xl transition-all flex items-center justify-center gap-2"
+                  >
+                    Sign In with Google Account
+                  </button>
+                  <button
+                    onClick={() => { setIsAnonymousLogin(true); setAuthError(null); }}
+                    disabled={submitting}
+                    className="w-full py-2 bg-slate-800 hover:bg-slate-900 text-white text-[10px] font-bold uppercase tracking-wide rounded-xl transition-all flex items-center justify-center gap-2"
+                  >
+                    Continue as Guest
+                  </button>
+                </div>
+              </>
+            )}
           </div>
-
-          {/* Quick Demo Bypass (Ideal for IFrame sandbox testing) */}
-          <div className="grid grid-cols-2 gap-3" id="quick-demoplay-bypass">
-            <button
-              onClick={() => handleDemoBypass("staff")}
-              disabled={submitting}
-              className="py-2.5 px-3 bg-slate-50 hover:bg-indigo-50/50 border border-slate-100 hover:border-indigo-200 text-slate-600 hover:text-indigo-600 rounded-xl text-[10px] font-bold uppercase tracking-wide transition-all flex items-center justify-center gap-1.5"
-            >
-              <Key className="w-3.5 h-3.5" />
-              Demo Staff
-            </button>
-            <button
-              onClick={() => handleDemoBypass("client")}
-              disabled={submitting}
-              className="py-2.5 px-3 bg-slate-50 hover:bg-indigo-50/50 border border-slate-100 hover:border-indigo-200 text-slate-600 hover:text-indigo-600 rounded-xl text-[10px] font-bold uppercase tracking-wide transition-all flex items-center justify-center gap-1.5"
-            >
-              <UserIcon className="w-3.5 h-3.5" />
-              Demo Client
-            </button>
-          </div>
-
-          {/* Google & Anonymous Login as Backup */}
-          {!isAnonymousLogin && (
-            <div className="flex flex-col gap-2 mt-2">
-              <button
-                onClick={handleGoogleSignIn}
-                disabled={submitting}
-                className="w-full py-2 bg-white border border-slate-200 hover:bg-slate-50 text-slate-600 text-[10px] font-bold uppercase tracking-wide rounded-xl transition-all flex items-center justify-center gap-2"
-              >
-                Sign In with Google Account
-              </button>
-              <button
-                onClick={() => setIsAnonymousLogin(true)}
-                disabled={submitting}
-                className="w-full py-2 bg-slate-800 hover:bg-slate-900 text-white text-[10px] font-bold uppercase tracking-wide rounded-xl transition-all flex items-center justify-center gap-2"
-              >
-                Continue as Guest
-              </button>
-            </div>
-          )}
         </motion.div>
       </div>
     );
@@ -1064,8 +1116,8 @@ export default function Home() {
           </div>
         )}
 
-        {/* Staff Cockpit Dashboard View */}
-        {userRole === "staff" && activeView === "cockpit" && (
+        {/* Staff Hotel Dashboard View */}
+        {userRole === "staff" && activeView === "Hotel" && (
           <div className="max-w-7xl w-full mx-auto space-y-6 p-4 md:p-0">
 
             {/* Shift Logbook - first thing staff sees */}
@@ -1099,7 +1151,7 @@ export default function Home() {
                   <BedDouble className="w-5 h-5" />
                 </div>
                 <div>
-                  <p className="text-[10px] uppercase font-bold text-slate-400 tracking-wider">Lanes Occupancy</p>
+                  <p className="text-[10px] uppercase font-bold text-slate-400 tracking-wider">Rooms Occupancy</p>
                   <h3 className="text-lg font-bold text-slate-800 mt-0.5">{roomOccupancyRate}%</h3>
                 </div>
               </div>

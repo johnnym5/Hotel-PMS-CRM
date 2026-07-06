@@ -47,7 +47,7 @@ The Sidebar component dynamically renders menu items based on the authenticated 
   2. Staff Management (Add/Revoke staff access)  
   3. System Settings (Configure dynamic rooms, pricing, taxes)  
 * **Staff (role: "staff"):**  
-  1. Cockpit Dashboard (Metrics & Quick Actions)  
+  1. Hotel Dashboard (Metrics & Quick Actions)  
   2. Room Timeline (Visual Calendar Scheduler)  
   3. Guest Registry (CRM Profiles & History)  
 * **Client (role: "client"):**  
@@ -143,7 +143,7 @@ Global application settings managed by Admins.
 * **Staff Access Management:** View all accounts with role: "staff". Ability to revoke access or reset the global staff registration passcode.  
 * **Inn Configuration:** A UI to add/remove rooms and update base nightly rates. This overrides the hardcoded ROOMS array, pulling dynamically from the settings Firestore collection.
 
-### **5.2 Staff Cockpit (role: "staff")**
+### **5.2 Staff Hotel (role: "staff")**
 
 **Visibility:** Innkeepers, Receptionists, Managers.
 

@@ -32,7 +32,7 @@ interface SidebarProps {
 
 const MENU_CONFIG = {
   staff: [
-    { id: "cockpit", label: "Cockpit Dashboard", icon: LayoutDashboard },
+    { id: "Hotel", label: "Hotel Dashboard", icon: LayoutDashboard },
     { id: "registry", label: "Guest Registry", icon: Users },
     { id: "timeline", label: "Room Timeline", icon: Calendar },
     { id: "housekeeping", label: "Housekeeping", icon: Sparkles },
