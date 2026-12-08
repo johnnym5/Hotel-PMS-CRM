@@ -309,11 +309,22 @@ service cloud.firestore {
       allow delete: if departmentStaff('hotel');
     }
     match /notifications/{id} {
-      allow read: if activeStaff() || (publicGuest() && resource.data.recipient == 'guest'
+      function staffCanNotifyGuest() {
+        let orderPath = /databases/$(database)/documents/portal_orders/$(request.resource.data.orderId);
+        return activeStaff()
+          && request.resource.data.recipient == 'guest'
+          && request.resource.data.ownerUid is string
+          && request.resource.data.orderId is string
+          && exists(orderPath)
+          && get(orderPath).data.ownerUid == request.resource.data.ownerUid
+          && get(orderPath).data.status in ['paid', 'denied']
+          && departmentStaff(get(orderPath).data.department);
+      }
+      allow read: if (activeStaff() && resource.data.recipient == 'staff')
+        || (publicGuest() && resource.data.recipient == 'guest'
         && resource.data.ownerUid == request.auth.uid);
-      allow create: if (activeStaff() && request.resource.data.recipient in ['staff', 'guest'])
-        || (publicGuest() && request.resource.data.recipient == 'guest'
-          && request.resource.data.ownerUid == request.auth.uid);
+      allow create: if (activeStaff() && request.resource.data.recipient == 'staff')
+        || staffCanNotifyGuest();
       allow update: if publicGuest() && resource.data.recipient == 'guest'
         && resource.data.ownerUid == request.auth.uid
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read'])

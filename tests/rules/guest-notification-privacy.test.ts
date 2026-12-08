@@ -14,6 +14,8 @@ describe('guest notification privacy', () => {
       await setDoc(doc(db, 'notifications', 'guest_first'), { recipient: 'guest', ownerUid: GUEST_UIDS.first, title: 'Ready', message: 'Room ready', read: false });
       await setDoc(doc(db, 'notifications', 'guest_second'), { recipient: 'guest', ownerUid: GUEST_UIDS.second, title: 'Ready', message: 'Room ready', read: false });
       await setDoc(doc(db, 'notifications', 'staff'), { recipient: 'staff', title: 'Shift', message: 'Close shift', read: false });
+      await setDoc(doc(db, 'portal_orders', 'hotel_order'), { ownerUid: GUEST_UIDS.first, department: 'hotel', status: 'paid' });
+      await setDoc(doc(db, 'portal_orders', 'lounge_order'), { ownerUid: GUEST_UIDS.second, department: 'lounge', status: 'paid' });
     });
 
     const ownDb = guestContext(GUEST_UIDS.first).firestore();
@@ -27,7 +29,20 @@ describe('guest notification privacy', () => {
     await assertFails(updateDoc(doc(ownDb, 'notifications', 'staff'), { read: true }));
     await assertFails(updateDoc(doc(ownDb, 'notifications', 'guest_first'), { ownerUid: GUEST_UIDS.second }));
     await assertFails(setDoc(doc(ownDb, 'notifications', 'spoofed'), { recipient: 'guest', ownerUid: GUEST_UIDS.second, title: 'Spoof', message: 'No', read: false }));
+    await assertFails(setDoc(doc(ownDb, 'notifications', 'self-created'), { recipient: 'guest', ownerUid: GUEST_UIDS.first, title: 'Self', message: 'No', read: false }));
     const staffDb = (await staffContext('hotel_staff')).firestore();
     await assertSucceeds(getDocs(query(collection(staffDb, 'notifications'), where('recipient', '==', 'staff'))));
+    await assertFails(getDocs(query(collection(staffDb, 'notifications'), where('recipient', '==', 'guest'))));
+    await assertFails(getDoc(doc(staffDb, 'notifications', 'guest_first')));
+    await assertSucceeds(setDoc(doc(staffDb, 'notifications', 'staff_order_notice'), {
+      recipient: 'guest', ownerUid: GUEST_UIDS.first, orderId: 'hotel_order', title: 'Payment received', message: 'Payment received.', read: false,
+    }));
+    await assertFails(setDoc(doc(staffDb, 'notifications', 'spoof_order_notice'), {
+      recipient: 'guest', ownerUid: GUEST_UIDS.second, orderId: 'hotel_order', title: 'Spoof', message: 'No.', read: false,
+    }));
+    const loungeDb = (await staffContext('lounge_staff')).firestore();
+    await assertFails(setDoc(doc(loungeDb, 'notifications', 'wrong_department_notice'), {
+      recipient: 'guest', ownerUid: GUEST_UIDS.first, orderId: 'hotel_order', title: 'Spoof', message: 'No.', read: false,
+    }));
   });
 });

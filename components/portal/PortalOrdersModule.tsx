@@ -131,7 +131,7 @@ export function PortalOrdersModule() {
             recipient: 'guest',
             title: status === 'paid' ? 'Payment Received' : 'Payment Not Received',
             message: status === 'paid' ? `Payment received for ${order.tableOrRoom}.` : `Your payment of ${fmt(order.amount)} was not received.`,
-          }, isSandbox, order.ownerUid);
+          }, isSandbox, order.ownerUid, order.id);
         } catch {
           setActionError('The order status was saved, but the guest notification could not be sent.');
         }

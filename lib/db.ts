@@ -1486,6 +1486,7 @@ function buildLoungeReadyNotification(order: PortalOrder): AppNotification {
   return {
     id: `portal_ready_${order.id}`,
     recipient: 'guest',
+    orderId: order.id,
     ...(order.ownerUid ? { ownerUid: order.ownerUid } : {}),
     title: 'Lounge order ready',
     message: `Your order for ${sanitizeGuestText(order.tableOrRoom, 100)} is ready.`,
@@ -1780,11 +1781,13 @@ export async function fetchNotifications(
 export async function pushNotification(
   notif: Omit<AppNotification, 'id' | 'read' | 'createdAt'>,
   isSandbox: boolean,
-  ownerUid?: string
+  ownerUid?: string,
+  orderId?: string
 ): Promise<void> {
   const full: AppNotification = {
     ...notif,
     ...(notif.recipient === 'guest' ? { ownerUid: ownerUid ?? auth.currentUser?.uid } : {}),
+    ...(notif.recipient === 'guest' && orderId ? { orderId } : {}),
     id: `ntf_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
     read: false,
     createdAt: new Date().toISOString(),

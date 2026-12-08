@@ -39,7 +39,6 @@ import {
   getPortalBankSettings,
   getGuestAuthProfile,
   markNotificationRead,
-  pushNotification,
   seedSandboxData,
   sanitizeGuestText,
   submitPortalOrder,
@@ -287,12 +286,6 @@ function PublicPortalContent() {
       submitLockRef.current = false;
       return;
     }
-    try {
-      await pushNotification(
-        { recipient: 'guest', title: 'Payment Pending', message: `Your payment of ${fmt(savedOrder.amount)} is pending staff confirmation.` },
-        isSandbox
-      );
-    } catch { /* The order is already saved; notification delivery must not invite a duplicate retry. */ }
     const nextHist = [savedOrder, ...history.filter((item) => item.id !== savedOrder.id)];
     setHistory(nextHist);
     setActiveOrder(savedOrder);
@@ -344,9 +337,6 @@ function PublicPortalContent() {
     };
     try {
       const savedOrder = await submitPortalOrder(order, isSandbox);
-      try {
-        await pushNotification({ recipient: 'guest', title: 'Payment Pending', message: `Your payment of ${fmt(savedOrder.amount)} is pending staff confirmation.` }, isSandbox);
-      } catch { /* Keep the saved order as the source of truth. */ }
       setActiveOrder(savedOrder);
       submitAttemptIdRef.current = null;
     } catch (error) {
