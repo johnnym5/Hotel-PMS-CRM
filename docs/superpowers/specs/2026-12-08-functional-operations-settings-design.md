@@ -27,10 +27,11 @@ Make each existing system setting produce its advertised effect, then expand the
 
 ### Inventory
 
-- Add a per-item reorder level to catalog items, editable by users who can manage that catalog.
-- Mark items as low stock when on-hand quantity is at or below the reorder level.
-- Show low-stock counts and item details in Inventory and the relevant operations dashboard. This is an in-app, data-derived alert; it does not depend on background jobs or push delivery.
-- Legacy items without a reorder level use a default of zero (no alert) until configured.
+- Keep the existing per-item `lowStockThreshold` editor and low-stock dashboard reporting; align both views so they use the same threshold rules.
+- Add a configurable default low-stock threshold for newly created catalog items, with a default of 5 units.
+- A per-item threshold overrides the default. Existing and new items without an explicit threshold use the configured default consistently in Inventory and dashboard analytics.
+- Mark an item low stock when on-hand quantity is at or below its effective threshold. Keep out-of-stock status distinct while still counting it as a stock alert.
+- Low-stock alerts remain in-app and data-derived; they do not depend on background jobs or push delivery.
 
 ### Hotel booking times
 
@@ -68,7 +69,7 @@ Make each existing system setting produce its advertised effect, then expand the
 - Public settings are updated in the same Firestore batch as private settings so the portal projection cannot partially lag after a successful save.
 - On write failure, leave the editor usable and display an actionable error. Do not roll back a setting in the UI without telling the user.
 - Old invoices display their saved amounts and omit service charge rows when no service-charge amount was recorded.
-- Old catalog items do not trigger low-stock warnings until a reorder level is set.
+- Explicit per-item low-stock thresholds remain unchanged when the default changes; items without an explicit threshold use the new default consistently.
 
 ## Validation
 
