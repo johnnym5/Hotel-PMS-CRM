@@ -12,11 +12,13 @@ import {
   signOut,
   sendPasswordResetEmail,
 } from 'firebase/auth';
-import { collection, doc, getDoc, getDocs, query, setDoc, where } from 'firebase/firestore';
-import { auth, db } from '@/lib/firebase';
-import { getSandboxUsers, resolveEmailByUsername, seedSandboxData } from '@/lib/db';
+import { doc, getDoc, setDoc } from 'firebase/firestore';
+import { auth, db, firebaseConfigStatus } from '@/lib/firebase';
+import { claimGuestUsername, ensureStaffUsernameLookup, getSandboxUsers, resolveUsernameLogin, seedSandboxData } from '@/lib/db';
+import { normalizeUsername } from '@/lib/authUsername';
 import { flushSyncQueue } from '@/lib/syncQueue';
 import { canAccessMode, getDefaultMode, getNavItems } from '@/lib/rbac';
+import { AuthAudience, getAuthAudienceDecision } from '@/lib/authAudience';
 import { NavId, OperationalMode, StaffUser, UserRole } from '@/lib/types';
 
 interface OperationsContextValue {
@@ -25,6 +27,9 @@ interface OperationsContextValue {
   activeNav: NavId;
   isSandbox: boolean;
   isLoading: boolean;
+  authAudience: AuthAudience;
+  authError: string | null;
+  authRedirecting: boolean;
   setActiveMode: (mode: OperationalMode) => void;
   setActiveNav: (nav: NavId) => void;
   setIsSandbox: (val: boolean) => void;
@@ -41,21 +46,27 @@ const OperationsContext = createContext<OperationsContextValue | null>(null);
 
 const SANDBOX_FLAG_KEY = 'see2ru_v2_sandbox';
 const SANDBOX_USER_KEY = 'see2ru_v2_active_user';
+const PENDING_GUEST_SIGNUP_KEY = 'see2ru_v2_pending_guest_username_signup';
 
-export function OperationsProvider({ children }: { children: React.ReactNode }) {
+export function OperationsProvider({ children, audience }: { children: React.ReactNode; audience: AuthAudience }) {
   const [currentUser, setCurrentUser] = useState<StaffUser | null>(null);
   const [activeMode, setActiveModeState] = useState<OperationalMode>('combined');
   const [activeNav, setActiveNav] = useState<NavId>('dashboard');
-  const [isSandbox, setIsSandboxState] = useState<boolean>(true);
+  const [isSandbox, setIsSandboxState] = useState<boolean>(false);
   const [isLoading, setIsLoading] = useState<boolean>(true);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [authRedirecting, setAuthRedirecting] = useState(false);
+  const requireFirebaseConfiguration = () => {
+    if (!firebaseConfigStatus.configured) throw new Error(`Firebase setup is incomplete: ${firebaseConfigStatus.missingFields.join(', ')}.`);
+  };
 
   useEffect(() => {
     seedSandboxData();
     const savedSandbox = localStorage.getItem(SANDBOX_FLAG_KEY);
-    const sandboxEnabled = savedSandbox !== 'false';
+    const sandboxEnabled = audience === 'staff' && savedSandbox === 'true';
     setIsSandboxState(sandboxEnabled);
 
-    if (sandboxEnabled) {
+    if (sandboxEnabled && audience === 'staff') {
       const savedUser = localStorage.getItem(SANDBOX_USER_KEY);
       if (savedUser) {
         const parsed = JSON.parse(savedUser) as StaffUser;
@@ -69,26 +80,70 @@ export function OperationsProvider({ children }: { children: React.ReactNode }) 
       return;
     }
 
+    if (!firebaseConfigStatus.configured) {
+      setAuthError(`This property is not configured. Set the required Firebase values: ${firebaseConfigStatus.missingFields.join(', ')}.`);
+      setIsLoading(false);
+      return;
+    }
+
+    let authChangeVersion = 0;
     const unsub = onAuthStateChanged(auth, async (fbUser) => {
+      const version = ++authChangeVersion;
       if (!fbUser) {
         setCurrentUser(null);
-        setIsLoading(false);
+        if (version === authChangeVersion) setIsLoading(false);
         return;
       }
-      const snap = await getDoc(doc(db, 'users', fbUser.uid));
-      if (snap.exists()) {
-        const userData = { id: snap.id, ...snap.data() } as StaffUser;
-        setCurrentUser(userData);
-        const defMode = getDefaultMode(userData.role);
-        setActiveModeState(defMode);
-        const navs = getNavItems(userData.role, defMode);
-        if (navs[0]) setActiveNav(navs[0].id);
+      try {
+        const snap = await getDoc(doc(db, 'users', fbUser.uid));
+        if (version !== authChangeVersion) return;
+        let userData = snap.exists() ? ({ id: snap.id, ...snap.data() } as StaffUser) : null;
+        const decision = getAuthAudienceDecision(audience, userData);
+        if (decision === 'allow' && audience === 'staff' && userData) {
+          setAuthError(null);
+          applyUserSession(userData);
+          void ensureStaffUsernameLookup(userData).catch((error) => {
+            console.warn('Could not refresh the staff username lookup:', error);
+          });
+        } else if (decision === 'allow' && audience === 'guest') {
+          setCurrentUser(null);
+          setAuthError(null);
+          const completingGuestSignup = typeof window !== 'undefined'
+            && window.sessionStorage.getItem(PENDING_GUEST_SIGNUP_KEY) === 'true';
+          if (typeof window !== 'undefined' && window.location.pathname === '/' && !completingGuestSignup) {
+            setAuthRedirecting(true);
+            window.location.replace('/portal');
+          }
+        } else if (audience === 'guest' && decision === 'wrong-audience') {
+          setCurrentUser(null);
+          setAuthError(null);
+          if (typeof window !== 'undefined') {
+            setAuthRedirecting(true);
+            window.location.replace('/staff');
+          }
+        } else {
+          setCurrentUser(null);
+          const message = decision === 'inactive-staff'
+            ? 'This staff account is inactive. Contact an administrator.'
+            : 'This account is not a staff account. Sign in through the guest page.';
+          setAuthError(message);
+          await signOut(auth);
+        }
+      } catch (error) {
+        if (version !== authChangeVersion) return;
+        console.error('Unable to load the signed-in user profile:', error);
+        setCurrentUser(null);
+        setAuthError('We could not verify this account. Try again when your connection is available.');
+      } finally {
+        if (version === authChangeVersion) setIsLoading(false);
       }
-      setIsLoading(false);
     });
 
-    return () => unsub();
-  }, []);
+    return () => {
+      authChangeVersion += 1;
+      unsub();
+    };
+  }, [audience]);
 
   const setIsSandbox = (val: boolean) => {
     setIsSandboxState(val);
@@ -109,65 +164,60 @@ export function OperationsProvider({ children }: { children: React.ReactNode }) 
   };
 
   const loginWithCredentials = async (identifier: string, password: string) => {
+    setAuthError(null);
     const trimmed = identifier.trim();
-    const email = trimmed.includes('@')
-      ? trimmed
-      : await resolveEmailByUsername(trimmed, isSandbox);
-
-    if (!email) {
-      throw new Error('No staff account found for that username or email.');
+    const usernameResolution = trimmed.includes('@') ? null : await resolveUsernameLogin(trimmed, isSandbox);
+    if (!trimmed.includes('@') && !usernameResolution) {
+      throw new Error('No account was found with that username. Try your email address instead.');
     }
-
+    if (usernameResolution && usernameResolution.accountType !== audience) {
+      throw new Error(usernameResolution.accountType === 'staff'
+        ? 'Staff accounts must sign in at /staff.'
+        : 'Guest accounts must sign in from the main guest page.');
+    }
     if (isSandbox) {
       if (!password.trim()) {
         throw new Error('Password is required.');
       }
-      if (email.toLowerCase() === 'su@see2ru.com') {
-        if (password !== 'Johnmary') {
-          throw new Error('Invalid credentials.');
-        }
-        const suUser: StaffUser = {
-          id: 'u_secret_su',
-          name: 'System Super Admin',
-          username: 'su',
-          email: 'SU@see2ru.com',
-          role: 'super_admin',
-          department: 'both',
-          status: 'active',
-        };
-        localStorage.setItem(SANDBOX_USER_KEY, JSON.stringify(suUser));
-        applyUserSession(suUser);
-        return;
-      }
       const users = await getSandboxUsers();
-      const matched = users.find((u) => u.email.toLowerCase() === email.toLowerCase());
+      const matched = usernameResolution
+        ? users.find((u) => u.id === usernameResolution.uid)
+        : users.find((u) => u.email.toLowerCase() === trimmed.toLowerCase());
       if (!matched) throw new Error('Invalid sandbox credentials.');
       if (matched.status === 'suspended') throw new Error('Account is suspended.');
       localStorage.setItem(SANDBOX_USER_KEY, JSON.stringify(matched));
       applyUserSession(matched);
       return;
     }
-
-    try {
-      await signInWithEmailAndPassword(auth, email, password);
-    } catch (err) {
-      if (email.toLowerCase() === 'su@see2ru.com' && password === 'Johnmary') {
-        const cred = await createUserWithEmailAndPassword(auth, email, password);
-        const suUser: StaffUser = {
-          id: cred.user.uid,
-          name: 'System Super Admin',
-          username: 'su',
-          email: 'SU@see2ru.com',
-          role: 'super_admin',
-          department: 'both',
-          status: 'active',
-        };
-        await setDoc(doc(db, 'users', cred.user.uid), suUser);
-        applyUserSession(suUser);
-        return;
-      }
-      throw err;
+    requireFirebaseConfiguration();
+    const email = usernameResolution?.email ?? trimmed;
+    const credential = await signInWithEmailAndPassword(auth, email, password);
+    if (usernameResolution && credential.user.uid !== usernameResolution.uid) {
+      await signOut(auth);
+      throw new Error('We could not verify this username. Try signing in with your email address.');
     }
+    const profileSnapshot = await getDoc(doc(db, 'users', credential.user.uid));
+    const profile = profileSnapshot.exists()
+      ? ({ id: profileSnapshot.id, ...profileSnapshot.data() } as StaffUser)
+      : null;
+    const decision = getAuthAudienceDecision(audience, profile);
+    if (decision !== 'allow') {
+      await signOut(auth);
+      const message = decision === 'inactive-staff'
+        ? 'This staff account is inactive. Contact an administrator.'
+        : audience === 'staff'
+          ? 'No active staff account is linked to this login. Use the guest sign-in page.'
+          : 'Staff accounts must sign in at /staff.';
+      setAuthError(message);
+      throw new Error(message);
+    }
+    if (audience === 'staff' && profile) {
+      applyUserSession(profile);
+      try { await ensureStaffUsernameLookup(profile); } catch (error) {
+        console.warn('Could not refresh the staff username lookup:', error);
+      }
+    }
+    else if (typeof window !== 'undefined') window.location.href = '/portal';
   };
 
   const applyUserSession = (user: StaffUser) => {
@@ -184,8 +234,26 @@ export function OperationsProvider({ children }: { children: React.ReactNode }) 
     email: string,
     password: string
   ) => {
+    if (audience !== 'guest') throw new Error('Public sign-up is available on the guest sign-in page only.');
+    setAuthError(null);
     if (!isSandbox) {
-      await createUserWithEmailAndPassword(auth, email.trim(), password);
+      requireFirebaseConfiguration();
+      const normalizedUsername = normalizeUsername(username);
+      if (typeof window !== 'undefined') window.sessionStorage.setItem(PENDING_GUEST_SIGNUP_KEY, 'true');
+      let credential: Awaited<ReturnType<typeof createUserWithEmailAndPassword>> | null = null;
+      try {
+        credential = await createUserWithEmailAndPassword(auth, email.trim(), password);
+        await claimGuestUsername(normalizedUsername);
+      } catch (error) {
+        if (credential) {
+          try { await deleteUser(credential.user); } catch (cleanupError) {
+            console.warn('Could not remove an account whose username could not be claimed:', cleanupError);
+          }
+        }
+        throw error;
+      } finally {
+        if (typeof window !== 'undefined') window.sessionStorage.removeItem(PENDING_GUEST_SIGNUP_KEY);
+      }
     }
     if (typeof window !== 'undefined') {
       window.location.href = '/portal';
@@ -193,45 +261,42 @@ export function OperationsProvider({ children }: { children: React.ReactNode }) 
   };
 
   const loginWithGoogle = async () => {
+    setAuthError(null);
     if (isSandbox) {
-      if (typeof window !== 'undefined') {
-        window.location.href = '/portal';
-      }
-      return;
+      throw new Error('Google sign-in is unavailable while Sandbox Mode is active.');
     }
+    requireFirebaseConfiguration();
     const provider = new GoogleAuthProvider();
+    provider.setCustomParameters({ prompt: 'select_account' });
     const cred = await signInWithPopup(auth, provider);
-    const emailLower = (cred.user.email || '').toLowerCase();
     const snap = await getDoc(doc(db, 'users', cred.user.uid));
-    if (snap.exists()) {
-      const userData = { id: snap.id, ...snap.data() } as StaffUser;
-      if (userData.status === 'suspended') {
-        await signOut(auth);
-        throw new Error('Your staff account is suspended.');
-      }
+    const userData = snap.exists() ? ({ id: snap.id, ...snap.data() } as StaffUser) : null;
+    const decision = getAuthAudienceDecision(audience, userData);
+    if (decision !== 'allow') {
+      await signOut(auth);
+      const message = decision === 'inactive-staff'
+        ? 'This staff account is inactive. Contact an administrator.'
+        : audience === 'staff'
+          ? 'This Google account is not linked to an active staff profile.'
+          : 'Staff accounts must sign in at /staff.';
+      setAuthError(message);
+      throw new Error(message);
+    }
+    if (audience === 'staff' && userData) {
       applyUserSession(userData);
-      return;
-    }
-    // Check staff whitelist by email
-    const q = query(collection(db, 'users'), where('email', '==', emailLower));
-    const qSnap = await getDocs(q);
-    if (!qSnap.empty) {
-      const wlData = { id: qSnap.docs[0].id, ...qSnap.docs[0].data() } as StaffUser;
-      if (wlData.status === 'suspended') {
-        await signOut(auth);
-        throw new Error('Your staff account is suspended.');
+      try { await ensureStaffUsernameLookup(userData); } catch (error) {
+        console.warn('Could not refresh the staff username lookup:', error);
       }
-      applyUserSession(wlData);
-      return;
-    }
-    // Not on staff whitelist -> route to Client Portal
-    if (typeof window !== 'undefined') {
+    } else if (typeof window !== 'undefined') {
       window.location.href = '/portal';
     }
   };
 
   const loginAsGuest = async () => {
+    if (audience !== 'guest') throw new Error('Guest access is available on the main sign-in page only.');
+    setAuthError(null);
     if (!isSandbox) {
+      requireFirebaseConfiguration();
       await signInAnonymously(auth);
     }
     if (typeof window !== 'undefined') {
@@ -240,6 +305,7 @@ export function OperationsProvider({ children }: { children: React.ReactNode }) 
   };
 
   const loginAsSandboxRole = async (role: UserRole) => {
+    if (audience !== 'staff') throw new Error('Sandbox staff roles are available on the staff sign-in page only.');
     setIsSandbox(true);
     const users = await getSandboxUsers();
     const matched = users.find((u) => u.role === role);
@@ -253,35 +319,38 @@ export function OperationsProvider({ children }: { children: React.ReactNode }) 
   };
 
   const sendResetEmail = async (email: string) => {
+    setAuthError(null);
     if (isSandbox) return;
+    requireFirebaseConfiguration();
     await sendPasswordResetEmail(auth, email.trim());
   };
 
   const logout = async () => {
     if (currentUser) {
-      const res = await flushSyncQueue(currentUser.department);
-      if (!res.success) {
-        const exitAnyway = confirm(
-          'Sync Failed (Network Offline): Unsynced operations remain queued locally on this device. Exit anyway?'
-        );
-        if (!exitAnyway) return;
+      try {
+        await Promise.race([
+          flushSyncQueue(currentUser.department),
+          new Promise((res) => setTimeout(() => res({ success: false, count: 0 }), 3000)),
+        ]);
+      } catch (err) {
+        console.warn('Sync queue flush error during logout:', err);
       }
     }
-    if (isSandbox) {
-      localStorage.removeItem(SANDBOX_USER_KEY);
-      setCurrentUser(null);
-      return;
-    }
-    if (currentUser?.isAnonymous && auth.currentUser) {
-      try {
+    try {
+      if (isSandbox) {
+        localStorage.removeItem(SANDBOX_USER_KEY);
+      } else if (currentUser?.isAnonymous && auth.currentUser) {
         await deleteUser(auth.currentUser);
-      } catch {
+      } else if (auth.currentUser) {
         await signOut(auth);
       }
-    } else {
-      await signOut(auth);
+    } catch (e) {
+      console.warn('Signout error:', e);
     }
     setCurrentUser(null);
+    if (typeof window !== 'undefined') {
+      window.location.href = '/';
+    }
   };
 
   return (
@@ -292,6 +361,9 @@ export function OperationsProvider({ children }: { children: React.ReactNode }) 
         activeNav,
         isSandbox,
         isLoading,
+        authAudience: audience,
+        authError,
+        authRedirecting,
         setActiveMode,
         setActiveNav,
         setIsSandbox,

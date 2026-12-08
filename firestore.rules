@@ -1,107 +1,330 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function profile() {
+      return signedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        ? get(/databases/$(database)/documents/users/$(request.auth.uid)).data : {};
+    }
+    function activeStaff() {
+      return signedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && profile().status == 'active'
+        && profile().role in ['super_admin', 'auditor', 'hotel_manager', 'lounge_manager', 'hotel_staff', 'lounge_staff'];
+    }
+    function owner() { return activeStaff() && profile().role == 'super_admin'; }
+    function auditor() { return activeStaff() && profile().role == 'auditor'; }
+    function manager() { return activeStaff() && profile().role in ['super_admin', 'hotel_manager', 'lounge_manager']; }
+    function departmentStaff(department) {
+      return activeStaff() && (owner()
+        || profile().role == department + '_manager'
+        || profile().role == department + '_staff');
+    }
+    function canReadDepartment(department) {
+      return activeStaff() && (owner() || auditor()
+        || profile().role == department + '_manager'
+        || profile().role == department + '_staff');
+    }
+    function publicGuest() {
+      // Every UID with a staff profile remains in the staff audience, even if suspended.
+      return signedIn() && !exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
 
-    // 1. Global Safety Net - Default Deny Catch-all
+    match /users/{uid} {
+      allow get: if signedIn() && (request.auth.uid == uid
+        || (activeStaff() && (owner() || auditor() || resource.data.department == profile().department)));
+      allow list: if activeStaff() && (owner() || auditor() || resource.data.department == profile().department);
+      // The first owner profile is provisioned by a trusted project administrator.
+      // Clients may add staff only after an owner document already exists.
+      allow create: if owner();
+      allow update: if owner() || (manager() && departmentStaff(resource.data.department)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'phone', 'roster']));
+      allow delete: if owner();
+    }
+
+    // Username lookup is deliberately get-only. A supplied username resolves to its
+    // Firebase Auth email; clients cannot list the directory in one request.
+    match /username_lookup/{username} {
+      allow get: if true;
+      allow list: if false;
+      allow create: if request.resource.data.keys().hasOnly(['username', 'uid', 'email', 'accountType'])
+        && request.resource.data.username == username
+        && username.matches('^[a-z0-9][a-z0-9._-]{2,29}$')
+        && request.resource.data.uid is string
+        && request.resource.data.email is string
+        && request.resource.data.email.matches('^.+@.+\\..+$')
+        && ((publicGuest()
+          && request.resource.data.uid == request.auth.uid
+          && request.resource.data.email == request.auth.token.email
+          && request.resource.data.accountType == 'guest')
+          || (activeStaff()
+            && request.resource.data.uid == request.auth.uid
+            && request.resource.data.email == profile().email
+            && request.resource.data.username == profile().username
+            && request.resource.data.accountType == 'staff')
+          || (manager() && request.resource.data.accountType == 'staff'));
+      allow update: if manager()
+        || (activeStaff()
+          && resource.data.accountType == 'staff'
+          && resource.data.uid == request.auth.uid
+          && request.resource.data.keys().hasOnly(['username', 'uid', 'email', 'accountType'])
+          && request.resource.data.username == profile().username
+          && request.resource.data.uid == request.auth.uid
+          && request.resource.data.email == profile().email
+          && request.resource.data.accountType == 'staff');
+      allow delete: if manager();
+    }
+
+    match /guest_profiles/{uid} {
+      allow get: if publicGuest() && request.auth.uid == uid;
+      allow list: if false;
+      allow create: if publicGuest()
+        && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['username', 'email'])
+        && request.resource.data.username.matches('^[a-z0-9][a-z0-9._-]{2,29}$')
+        && request.resource.data.email == request.auth.token.email
+        && getAfter(/databases/$(database)/documents/username_lookup/$(request.resource.data.username)).data.uid == uid
+        && getAfter(/databases/$(database)/documents/username_lookup/$(request.resource.data.username)).data.accountType == 'guest';
+      allow update, delete: if false;
+    }
+
+    match /settings/{id} {
+      allow read: if activeStaff();
+      allow write: if manager();
+    }
+    match /public_settings/{id} {
+      allow read: if signedIn();
+      allow write: if manager();
+    }
+
+    match /rooms/{id} {
+      allow read: if (canReadDepartment('hotel') && resource.data.department == 'hotel')
+        || (publicGuest() && resource.data.department == 'hotel' && resource.data.status == 'available');
+      allow create: if departmentStaff('hotel') && manager() && request.resource.data.department == 'hotel';
+      allow delete: if departmentStaff('hotel') && manager() && resource.data.department == 'hotel';
+      allow update: if (departmentStaff('hotel') && manager()
+          && resource.data.department == 'hotel' && request.resource.data.department == 'hotel')
+        || (departmentStaff('hotel') && resource.data.department == 'hotel' && request.resource.data.department == 'hotel'
+          && request.resource.data.diff(resource.data).affectedKeys()
+            .hasOnly(['status', 'guestName', 'guestPhone', 'guestLocation', 'stayNights', 'stayNightlyRate', 'guestCharges', 'occupiedSince', 'expectedCheckout'])
+          && !(resource.data.status == 'maintenance' && request.resource.data.status == 'available'));
+    }
+    match /lounge_tables/{id} {
+      allow read: if canReadDepartment('lounge') && resource.data.department == 'lounge';
+      allow create: if departmentStaff('lounge') && manager() && request.resource.data.department == 'lounge';
+      allow delete: if departmentStaff('lounge') && manager() && resource.data.department == 'lounge';
+      allow update: if (departmentStaff('lounge') && manager()
+          && resource.data.department == 'lounge' && request.resource.data.department == 'lounge')
+        || (departmentStaff('lounge') && resource.data.department == 'lounge'
+          && request.resource.data.department == 'lounge'
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'guestName', 'occupiedSince']));
+    }
+    match /catalog_categories/{id} {
+      allow read: if canReadDepartment(resource.data.department)
+        || (publicGuest() && resource.data.department == 'lounge');
+      allow create: if departmentStaff(request.resource.data.department) && manager();
+      allow update: if departmentStaff(resource.data.department) && manager();
+      allow delete: if departmentStaff(resource.data.department) && manager();
+    }
+    match /catalog_items/{id} {
+      allow read: if canReadDepartment(resource.data.department)
+        || (publicGuest() && resource.data.department == 'lounge');
+      allow create: if departmentStaff(request.resource.data.department) && manager();
+      allow delete: if departmentStaff(resource.data.department) && manager();
+      allow update: if (departmentStaff(resource.data.department) && manager())
+        || (departmentStaff(resource.data.department)
+          && request.resource.data.diff(resource.data).affectedKeys()
+            .hasOnly(['stockQty', 'isAvailable', 'lastRestockedAt']));
+    }
+
+    match /invoices/{id} {
+      allow read: if canReadDepartment(resource.data.department);
+      allow create: if departmentStaff(request.resource.data.department)
+        && request.resource.data.id == id
+        && request.resource.data.createdBy == request.auth.uid
+        && request.resource.data.amount is number && request.resource.data.amount > 0
+        && request.resource.data.paymentMethod in ['cash', 'pos', 'transfer', 'split']
+        && request.resource.data.items is list && request.resource.data.items.size() <= 40
+        && (!('discountAmount' in request.resource.data) || manager());
+      allow update: if departmentStaff(resource.data.department) && manager()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'voidedAt', 'voidedBy'])
+        && request.resource.data.status == 'voided'
+        && request.resource.data.voidedBy == request.auth.uid;
+      allow delete: if false;
+    }
+    match /audit_logs/{id} {
+      allow read: if (manager() || auditor())
+        && (owner() || auditor() || resource.data.department == profile().department);
+      allow create: if departmentStaff(request.resource.data.department)
+        && request.resource.data.actorId == request.auth.uid
+        && request.resource.data.action in [
+          'Discounted Invoice Recorded', 'Invoice Voided',
+          'Portal Order Payment Confirmed', 'Portal Order Denied',
+          'Maintenance Ticket Updated', 'Maintenance Ticket Resolved'
+        ];
+      allow update, delete: if false;
+    }
+    match /expenses/{id} {
+      allow read: if canReadDepartment(resource.data.department);
+      allow create: if departmentStaff(request.resource.data.department);
+      allow update, delete: if false;
+    }
+    match /shift_reconciliations/{id} {
+      allow read: if canReadDepartment(resource.data.department);
+      allow create: if departmentStaff(request.resource.data.department);
+      allow update, delete: if false;
+    }
+    match /guests/{id} {
+      allow read: if manager() || auditor();
+      allow create, update: if manager();
+      allow delete: if false;
+    }
+    match /hr_profiles/{id} {
+      allow read: if manager() || auditor();
+      allow write: if manager();
+    }
+    match /performance_reviews/{id} {
+      allow read: if manager() || auditor();
+      allow create: if manager();
+      allow update, delete: if false;
+    }
+    match /attendance_logs/{id} {
+      allow read: if canReadDepartment(resource.data.department);
+      allow create: if activeStaff() && request.resource.data.staffId == request.auth.uid
+        && departmentStaff(request.resource.data.department);
+      allow update: if activeStaff() && resource.data.staffId == request.auth.uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['clockOut']);
+      allow delete: if false;
+    }
+    match /shift_tasks/{id} {
+      allow read: if canReadDepartment(resource.data.department);
+      allow create: if departmentStaff(request.resource.data.department);
+      allow update: if (departmentStaff(resource.data.department) && manager())
+        || (departmentStaff(resource.data.department) && resource.data.assignedTo == request.auth.uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status']));
+      allow delete: if false;
+    }
+    match /maintenance_tickets/{id} {
+      allow read: if canReadDepartment(resource.data.department);
+      allow create: if departmentStaff(request.resource.data.department)
+        && request.resource.data.updatedBy == request.auth.uid
+        && request.resource.data.status in ['reported', 'assigned', 'in_progress'];
+      allow update: if departmentStaff(resource.data.department) && manager()
+        && request.resource.data.department == resource.data.department
+        && resource.data.status != 'resolved'
+        && request.resource.data.status in ['reported', 'assigned', 'in_progress', 'resolved'];
+      allow delete: if false;
+    }
+    match /leave_requests/{id} {
+      allow read: if manager() || auditor() || (activeStaff() && resource.data.staffId == request.auth.uid);
+      allow create: if activeStaff() && request.resource.data.staffId == request.auth.uid
+        && request.resource.data.status == 'pending';
+      allow update: if manager() || (activeStaff() && resource.data.staffId == request.auth.uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['reason', 'startDate', 'endDate', 'leaveType']));
+      allow delete: if false;
+    }
+    match /portal_orders/{id} {
+      // Guests read their own existing orders. They may also check a missing random
+      // order ID during the idempotent create transaction; missing docs contain no data.
+      allow get: if (resource == null && publicGuest())
+        || (resource != null && (canReadDepartment(resource.data.department)
+          || (publicGuest() && resource.data.ownerUid == request.auth.uid)));
+      allow list: if canReadDepartment(resource.data.department)
+        || (publicGuest() && resource.data.ownerUid == request.auth.uid);
+      allow create: if publicGuest()
+        && request.resource.data.id == id
+        && request.resource.data.ownerUid == request.auth.uid
+        && request.resource.data.department in ['hotel', 'lounge']
+        && request.resource.data.status == 'pending'
+        && request.resource.data.amount is number && request.resource.data.amount > 0
+        && request.resource.data.amount <= 100000000
+        && request.resource.data.customerName is string && request.resource.data.customerName.size() >= 2
+        && request.resource.data.customerName.size() <= 80
+        && request.resource.data.customerName.matches('^[^<>]*$')
+        && request.resource.data.customerPhone is string && request.resource.data.customerPhone.size() >= 5
+        && request.resource.data.customerPhone.size() <= 30
+        && request.resource.data.customerPhone.matches('^[0-9+(). -]+$')
+        && request.resource.data.tableOrRoom is string && request.resource.data.tableOrRoom.size() <= 100
+        && request.resource.data.tableOrRoom.matches('^[^<>]*$')
+        && request.resource.data.itemsSummary is string && request.resource.data.itemsSummary.size() <= 1000
+        && request.resource.data.itemsSummary.matches('^[^<>]*$')
+        && (request.resource.data.department != 'hotel'
+          || (request.resource.data.customerLocation is string
+            && request.resource.data.customerLocation.size() >= 1
+            && request.resource.data.customerLocation.size() <= 160
+            && request.resource.data.customerLocation.matches('^[^<>]*$')));
+      allow update: if departmentStaff(resource.data.department)
+        && resource.data.status == 'pending'
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'resolvedBy', 'resolvedAt'])
+        && request.resource.data.status in ['paid', 'denied']
+        && request.resource.data.resolvedBy == request.auth.uid
+        || (departmentStaff('lounge')
+          && resource.data.department == 'lounge'
+          && resource.data.status == 'paid'
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'prepStatus', 'prepReadyAtMs', 'prepRemainingMs', 'prepReadyNotifiedAt'
+          ])
+          && request.resource.data.prepStatus in ['running', 'paused', 'ready']
+          && request.resource.data.prepReadyAtMs is int
+          && request.resource.data.prepRemainingMs is int
+          && request.resource.data.prepReadyAtMs >= 0
+          && request.resource.data.prepRemainingMs >= 0
+          && (!('prepReadyNotifiedAt' in request.resource.data) || request.resource.data.prepReadyNotifiedAt is string));
+      allow delete: if false;
+    }
+    match /portal_rate_limits/{uid} {
+      allow read: if publicGuest() && request.auth.uid == uid;
+      allow create: if publicGuest() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['windowStartMs', 'count'])
+        && request.resource.data.count == 1
+        && request.resource.data.windowStartMs is int
+        && request.resource.data.windowStartMs <= request.time.toMillis()
+        && request.resource.data.windowStartMs >= request.time.toMillis() - 60000;
+      allow update: if publicGuest() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['windowStartMs', 'count'])
+        && request.resource.data.count is int
+        && request.resource.data.windowStartMs is int
+        && ((resource.data.windowStartMs > request.time.toMillis() - 3600000
+          && request.resource.data.windowStartMs == resource.data.windowStartMs
+          && request.resource.data.count == resource.data.count + 1
+          && request.resource.data.count <= 6)
+          || (resource.data.windowStartMs <= request.time.toMillis() - 3600000
+            && request.resource.data.count == 1
+            && request.resource.data.windowStartMs <= request.time.toMillis()
+            && request.resource.data.windowStartMs >= request.time.toMillis() - 60000));
+      allow delete: if false;
+    }
+    match /room_booking_locks/{lockId} {
+      // Lock documents contain only a room ID, date, status and expiry; guests can check availability.
+      allow read: if publicGuest() || canReadDepartment('hotel');
+      allow create: if publicGuest()
+        && request.resource.data.keys().hasOnly(['roomId', 'date', 'expiresAtMs', 'status'])
+        && request.resource.data.status == 'pending'
+        && request.resource.data.expiresAtMs > request.time.toMillis()
+        && request.resource.data.expiresAtMs <= request.time.toMillis() + 1800000;
+      allow update: if departmentStaff('hotel')
+        || (publicGuest() && resource.data.expiresAtMs <= request.time.toMillis()
+          && request.resource.data.status == 'pending'
+          && request.resource.data.expiresAtMs > request.time.toMillis()
+          && request.resource.data.expiresAtMs <= request.time.toMillis() + 1800000);
+      allow delete: if departmentStaff('hotel');
+    }
+    match /notifications/{id} {
+      allow read: if activeStaff() || (publicGuest() && resource.data.recipient == 'guest'
+        && resource.data.ownerUid == request.auth.uid);
+      allow create: if (activeStaff() && request.resource.data.recipient in ['staff', 'guest'])
+        || (publicGuest() && request.resource.data.recipient == 'guest'
+          && request.resource.data.ownerUid == request.auth.uid);
+      allow update: if publicGuest() && resource.data.recipient == 'guest'
+        && resource.data.ownerUid == request.auth.uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read'])
+        && request.resource.data.read is bool
+        || (activeStaff() && resource.data.recipient == 'staff'
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read'])
+          && request.resource.data.read is bool);
+      allow delete: if false;
+    }
     match /{document=**} {
       allow read, write: if false;
     }
-
-    // --- PRIMITIVE HELPERS ---
-    function isSignedIn() {
-      return request.auth != null;
-    }
-
-    function isEmailVerified() {
-      return isSignedIn();
-    }
-
-    function isValidId(id) {
-      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
-    }
-
-    // --- ENTITY VALIDATION SCHEMAS ---
-
-    // Guest Validation Schema
-    function isValidGuest(data) {
-      return data.name is string && data.name.size() > 0 && data.name.size() <= 100
-        && (data.email == null || (data.email is string && data.email.size() <= 100))
-        && (data.phone == null || (data.phone is string && data.phone.size() <= 50))
-        && (data.notes == null || (data.notes is string && data.notes.size() <= 1000))
-        && data.ownerId is string && data.ownerId == request.auth.uid;
-    }
-
-    function isValidGuestCreate(data) {
-      return isValidGuest(data)
-        && data.keys().hasAll(['name', 'ownerId', 'createdAt', 'updatedAt'])
-        && data.keys().size() <= 7
-        && data.createdAt == request.time
-        && data.updatedAt == request.time;
-    }
-
-    function isValidGuestUpdate(data) {
-      return isValidGuest(data)
-        && data.updatedAt == request.time
-        // Immortal Field Safeguards
-        && data.createdAt == resource.data.createdAt
-        && data.ownerId == resource.data.ownerId;
-    }
-
-    // Booking Validation Schema
-    function isValidBooking(data) {
-      return data.guestId is string && data.guestId.size() <= 128
-        && data.guestName is string && data.guestName.size() > 0 && data.guestName.size() <= 100
-        && data.roomNumber is string && data.roomNumber.size() > 0 && data.roomNumber.size() <= 20
-        && data.checkIn is string && data.checkIn.size() == 10
-        && data.checkOut is string && data.checkOut.size() == 10
-        && data.status is string && (data.status == 'confirmed' || data.status == 'checked_in' || data.status == 'checked_out' || data.status == 'cancelled')
-        && (data.totalAmount == null || data.totalAmount is number)
-        && (data.notes == null || (data.notes is string && data.notes.size() <= 1000))
-        && data.ownerId is string && data.ownerId == request.auth.uid;
-    }
-
-    function isValidBookingCreate(data) {
-      return isValidBooking(data)
-        && data.keys().hasAll(['guestId', 'guestName', 'roomNumber', 'checkIn', 'checkOut', 'status', 'ownerId', 'createdAt', 'updatedAt'])
-        && data.keys().size() <= 11
-        && data.createdAt == request.time
-        && data.updatedAt == request.time;
-    }
-
-    function isValidBookingUpdate(data) {
-      return isValidBooking(data)
-        && data.updatedAt == request.time
-        // Immortal Field Safeguards
-        && data.createdAt == resource.data.createdAt
-        && data.ownerId == resource.data.ownerId;
-    }
-
-    // --- COLLECTION ACCESS RULES ---
-
-    // Users Collection
-    match /users/{userId} {
-      allow read, write: if isSignedIn() && request.auth.uid == userId;
-    }
-
-    // Guests Collection
-    match /guests/{guestId} {
-      allow get: if isEmailVerified() && (guestId == request.auth.uid || resource == null || resource.data.ownerId == request.auth.uid);
-      allow list: if isEmailVerified() && resource.data.ownerId == request.auth.uid;
-      allow create: if isEmailVerified() && isValidId(guestId) && isValidGuestCreate(request.resource.data);
-      allow update: if isEmailVerified() && isValidId(guestId) && isValidGuestUpdate(request.resource.data) && resource.data.ownerId == request.auth.uid;
-      allow delete: if isEmailVerified() && isValidId(guestId) && resource.data.ownerId == request.auth.uid;
-    }
-
-    // Bookings Collection
-    match /bookings/{bookingId} {
-      allow get: if isEmailVerified() && (resource == null || resource.data.ownerId == request.auth.uid);
-      allow list: if isEmailVerified() && resource.data.ownerId == request.auth.uid;
-      // Global Consistency Invariant: Ensures the referenced guest exists in the database
-      allow create: if isEmailVerified() && isValidId(bookingId) && isValidBookingCreate(request.resource.data)
-        && exists(/databases/$(database)/documents/guests/$(request.resource.data.guestId));
-      allow update: if isEmailVerified() && isValidId(bookingId) && isValidBookingUpdate(request.resource.data) && resource.data.ownerId == request.auth.uid;
-      allow delete: if isEmailVerified() && isValidId(bookingId) && resource.data.ownerId == request.auth.uid;
-    }
-
   }
 }

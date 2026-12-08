@@ -9,11 +9,12 @@ import {
   doc,
   updateDoc,
   deleteDoc,
-  addDoc,
   serverTimestamp,
   getDocs,
 } from "firebase/firestore";
 import { db } from "../lib/firebase";
+import { useOperations } from "../context/OperationsContext";
+import { createStaffAccountWithAuth } from "../lib/db";
 import {
   Users,
   Shield,
@@ -57,11 +58,11 @@ const ALL_PERMISSIONS = [
 
 const getSandboxStaff = (): StaffUser[] => {
   try {
-    const raw = localStorage.getItem("innsphere_sandbox_staff");
+    const raw = localStorage.getItem("see2ru_sandbox_staff");
     return raw ? JSON.parse(raw) : [
       {
         uid: "sandbox_staff_id",
-        email: "demo_staff@innsphere.com",
+        email: "demo_staff@see2ru.com",
         role: "staff",
         displayName: "Demo Staff Operator",
         username: "demostaff",
@@ -72,8 +73,8 @@ const getSandboxStaff = (): StaffUser[] => {
 };
 
 const saveSandboxStaff = (list: StaffUser[]) => {
-  localStorage.setItem("innsphere_sandbox_staff", JSON.stringify(list));
-  window.dispatchEvent(new Event("innsphere_local_update"));
+  localStorage.setItem("see2ru_sandbox_staff", JSON.stringify(list));
+  window.dispatchEvent(new Event("see2ru_local_update"));
 };
 
 // ─── Toast helper ─────────────────────────────────────────────────────────────
@@ -91,6 +92,7 @@ function useToast() {
 // ─── Main Component ───────────────────────────────────────────────────────────
 
 export default function StaffManagement() {
+  const { currentUser } = useOperations();
   const [staffList, setStaffList] = useState<StaffUser[]>([]);
   const [loading, setLoading] = useState(true);
   const [isSandbox, setIsSandbox] = useState(false);
@@ -105,6 +107,7 @@ export default function StaffManagement() {
     username: "",
     email: "",
     password: "",
+    department: "hotel" as "hotel" | "lounge",
     permissions: [] as string[],
   });
   const [submitting, setSubmitting] = useState(false);
@@ -114,20 +117,27 @@ export default function StaffManagement() {
 
   // ── Bootstrap ──────────────────────────────────────────────────────────────
   useEffect(() => {
-    const sb = localStorage.getItem("innsphere_sandbox_mode") === "true";
+    const sb = localStorage.getItem("see2ru_sandbox_mode") === "true";
     setIsSandbox(sb);
 
     if (sb) {
       setStaffList(getSandboxStaff());
       setLoading(false);
       const handler = () => setStaffList(getSandboxStaff());
-      window.addEventListener("innsphere_local_update", handler);
-      return () => window.removeEventListener("innsphere_local_update", handler);
+      window.addEventListener("see2ru_local_update", handler);
+      return () => window.removeEventListener("see2ru_local_update", handler);
     }
 
-    const q = query(collection(db, "users"), where("role", "==", "staff"));
+    const constraints = [where("role", "in", ["hotel_staff", "lounge_staff"])];
+    if (currentUser?.role !== "super_admin" && currentUser?.role !== "auditor") {
+      constraints.push(where("department", "==", currentUser?.department ?? "hotel"));
+    }
+    const q = query(collection(db, "users"), ...constraints);
     const unsub = onSnapshot(q, (snap) => {
-      setStaffList(snap.docs.map((d) => ({ uid: d.id, ...d.data() } as StaffUser)));
+      setStaffList(snap.docs.map((d) => {
+        const data = d.data();
+        return { uid: d.id, ...data, displayName: data.displayName ?? data.name } as StaffUser;
+      }));
       setLoading(false);
     });
     return () => unsub();
@@ -136,7 +146,7 @@ export default function StaffManagement() {
   // ── Open modal ─────────────────────────────────────────────────────────────
   const openAdd = () => {
     setEditingStaff(null);
-    setForm({ displayName: "", username: "", email: "", password: "", permissions: [] });
+    setForm({ displayName: "", username: "", email: "", password: "", department: "hotel", permissions: [] });
     setFormError(null);
     setShowModal(true);
   };
@@ -148,6 +158,7 @@ export default function StaffManagement() {
       username: staff.username || "",
       email: staff.email,
       password: "",
+      department: "hotel",
       permissions: staff.permissions || [],
     });
     setFormError(null);
@@ -182,7 +193,7 @@ export default function StaffManagement() {
           show("Staff member updated.");
         } else {
           await updateDoc(doc(db, "users", editingStaff.uid), {
-            displayName: form.displayName,
+            name: form.displayName,
             username: form.username,
             permissions: form.permissions,
             updatedAt: serverTimestamp(),
@@ -222,19 +233,16 @@ export default function StaffManagement() {
           );
           if (!dupCheck.empty) { setFormError("Username is already taken."); return; }
 
-          // Write to staff_invitations — a Cloud Function / Admin SDK would create the Auth user
-          await addDoc(collection(db, "staff_invitations"), {
-            displayName: form.displayName,
+          await createStaffAccountWithAuth({
+            id: "",
+            name: form.displayName.trim(),
             username: form.username.toLowerCase(),
-            email: form.email,
-            // In production, Cloud Function picks this up and creates Auth user
-            tempPassword: form.password,
-            role: "staff",
-            permissions: form.permissions,
-            status: "pending",
-            createdAt: serverTimestamp(),
-          });
-          show("Invitation queued. Staff member will be created by the server shortly.");
+            email: form.email.trim().toLowerCase(),
+            role: form.department === "hotel" ? "hotel_staff" : "lounge_staff",
+            department: form.department,
+            status: "active",
+          }, form.password, false);
+          show("Staff account created. Share the temporary password securely.");
         }
       }
 
@@ -321,7 +329,7 @@ export default function StaffManagement() {
         <div className="flex items-center gap-2 bg-amber-50 border border-amber-200 rounded-xl px-4 py-3 text-xs text-amber-700 font-medium">
           <AlertCircle className="w-4 h-4 flex-shrink-0" />
           <span>
-            <strong>Sandbox Mode:</strong> Changes are saved to localStorage only. In Firebase mode, new staff are queued to a <code>staff_invitations</code> collection for server-side creation.
+            <strong>Sandbox Mode:</strong> Changes are saved to localStorage only. Firebase mode creates staff accounts directly with Firebase Authentication.
           </span>
         </div>
       )}
@@ -488,6 +496,20 @@ export default function StaffManagement() {
                     </div>
                   </div>
 
+                  {!editingStaff && (
+                    <div className="space-y-1.5">
+                      <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Department</label>
+                      <select
+                        value={form.department}
+                        onChange={(e) => setForm((f) => ({ ...f, department: e.target.value as "hotel" | "lounge" }))}
+                        className="w-full px-3 py-2.5 bg-slate-50 dark:bg-slate-700/50 border border-slate-200 dark:border-slate-600 rounded-xl text-xs font-medium"
+                      >
+                        <option value="hotel">Hotel</option>
+                        <option value="lounge">Lounge</option>
+                      </select>
+                    </div>
+                  )}
+
                   {/* Email (disabled if editing) */}
                   <div className="space-y-1.5">
                     <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Email Address</label>
@@ -524,7 +546,7 @@ export default function StaffManagement() {
                       <p className="text-[10px] text-slate-400">
                         {isSandbox
                           ? "In sandbox, password is stored locally for demo purposes only."
-                          : "A server-side function will create the auth account. Staff should reset their password on first login."}
+                          : "Firebase Authentication creates the account directly. Share the temporary password securely."}
                       </p>
                     </div>
                   )}

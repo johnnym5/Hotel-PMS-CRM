@@ -1,0 +1,24 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    function signedIn() { return request.auth != null; }
+    function profile() { return firestore.get(/databases/(default)/documents/users/$(request.auth.uid)).data; }
+    function activeStaff() { return signedIn() && profile().status == 'active'; }
+    function canAccessDepartment(department) {
+      return activeStaff() && (profile().role == 'super_admin'
+        || profile().role == 'auditor'
+        || profile().department == department);
+    }
+
+    match /expense-receipts/{department}/{fileName} {
+      allow read: if department in ['hotel', 'lounge'] && canAccessDepartment(department);
+      allow create: if department in ['hotel', 'lounge'] && canAccessDepartment(department)
+        && request.resource.size < 5 * 1024 * 1024
+        && request.resource.contentType.matches('image/(jpeg|png|webp)')
+        && (profile().role == 'super_admin'
+          || profile().role == department + '_manager'
+          || profile().role == department + '_staff');
+      allow update, delete: if false;
+    }
+  }
+}

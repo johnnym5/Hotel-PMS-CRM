@@ -9,11 +9,8 @@ node_modules/
 /build/
 
 # Environment variables and secrets
-.env
-.env.local
-.env.*.local
-.env.production.local
-.env.development.local
+.env*
+!.env.example
 .env.test.local
 
 # Firebase and API credentials
@@ -46,6 +43,9 @@ lerna-debug.log*
 # Testing
 coverage/
 .nyc_output/
+test-results/
+playwright-report/
+*.tsbuildinfo
 
 # Cache
 .eslintcache
