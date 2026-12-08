@@ -11,6 +11,7 @@ Replace the current sparse Daily Snapshot with a concise, interactive home dashb
 
 - Front desk and lounge staff can quickly see today’s operational priorities and reach the relevant module from a dashboard card.
 - Managers and administrators can review daily, weekly, and monthly trends, with hotel/lounge scope following the current operational mode and role permissions.
+- Staff, managers, administrators, and auditors each see only the departments, records, metrics, and actions allowed by their existing role. A dashboard or Analytics view must never broaden access that the user does not have in its source module.
 - Charts and totals reflect persisted application records and update in place on refresh; they do not require a full page reload.
 - Missing or insufficient source data is identified clearly instead of being presented as a fabricated result.
 - The home dashboard remains a quick overview. Deeper comparisons and rankings belong on Analytics.
@@ -34,6 +35,7 @@ Add an Analytics & Reports navigation item with:
 
 - A date-range control for day, week, and month, plus previous/next period navigation and a clear selected range.
 - Department scope consistent with current mode and access; no data outside the user's authorized department.
+- The Analytics navigation item and each report section follow role-based access. Hidden or inaccessible source data must not be fetched, aggregated, or exposed through totals, chart tooltips, comparisons, or exports.
 - A compact top line of sales, transaction count, average transaction value, and comparison with the immediately preceding equivalent period.
 - Responsive charts for revenue trend, revenue by payment method, top-selling items, transaction volume by hour, revenue by staff shift, and inventory value/low stock.
 - A maintenance summary for open faults and their priority/status, with a link to Maintenance.
@@ -56,6 +58,7 @@ Add an Analytics & Reports navigation item with:
 - Extend the existing client-side data access layer to provide the records needed by the home dashboard and analytics, reusing its current sandbox/local-storage and Firestore code paths where possible. Include shift tasks/notes, attendance, and current-user attendance mutation for the home dashboard.
 - Keep aggregation in typed client-side selectors/helpers so time range and department filters do not issue a query for every chart.
 - Respect the existing staff-scope checks and Firestore rules. Any additional reads must be allowed for the same roles that can already view the relevant source module.
+- Apply role and department filtering before aggregation, not only in the UI. Staff dashboards must not reveal cross-department sales, inventory, staff activity, or maintenance details. Read-only roles may inspect only the data their current permissions allow and receive no mutation controls.
 - Refresh individual dashboard data on an interval (target 30 seconds) and offer manual refresh. Show the last successful refresh; surface fetch errors while preserving the last good view.
 - Do not add Cloud Functions, Cloud Run, or a non-static Next.js server dependency.
 - Keep existing operational modules as the sole editors for their records. Dashboard cards only navigate to them.
