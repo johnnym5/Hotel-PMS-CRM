@@ -1,6 +1,6 @@
 # Operations Dashboard and Analytics Design
 
-**Status:** Approved in chat; written spec awaiting user review  
+**Status:** Approved by user
 **Date:** 2026-12-08
 
 ## Goal
