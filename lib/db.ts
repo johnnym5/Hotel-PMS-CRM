@@ -1,4 +1,4 @@
-import { collection, deleteDoc, deleteField, doc, getDoc, getDocs, query, runTransaction, setDoc, where, writeBatch } from 'firebase/firestore';
+import { collection, deleteDoc, deleteField, doc, getDoc, getDocs, query, runTransaction, setDoc, where, writeBatch, type Firestore } from 'firebase/firestore';
 import { auth, db, storage } from './firebase';
 import { getPortalOrdersAudience } from './portalAccess';
 import { getDownloadURL, ref as storageRef, uploadString } from 'firebase/storage';
@@ -480,7 +480,7 @@ export async function fetchPublicCatalogData(isSandbox: boolean): Promise<{
     };
   }
   const [roomsSnap, categorySnap, catalogSnap] = await Promise.all([
-    getDocs(query(collection(db, 'rooms'), where('status', '==', 'available'))),
+    getDocs(getPublicRoomsQuery(db)),
     getDocs(query(collection(db, 'catalog_categories'), where('department', '==', 'lounge'))),
     getDocs(query(collection(db, 'catalog_items'), where('department', '==', 'lounge'))),
   ]);
@@ -489,6 +489,14 @@ export async function fetchPublicCatalogData(isSandbox: boolean): Promise<{
     categories: categorySnap.docs.map((d) => ({ id: d.id, ...d.data() } as CatalogCategory)),
     catalog: catalogSnap.docs.map((d) => ({ id: d.id, ...d.data() } as CatalogItem)),
   };
+}
+
+export function getPublicRoomsQuery(database: Firestore) {
+  return query(
+    collection(database, 'rooms'),
+    where('department', '==', 'hotel'),
+    where('status', '==', 'available'),
+  );
 }
 
 export async function fetchFinanceData(isSandbox: boolean): Promise<{

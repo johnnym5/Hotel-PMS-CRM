@@ -1,7 +1,8 @@
 import { afterAll, beforeAll, beforeEach, describe, it } from 'vitest';
 import { assertFails, assertSucceeds } from '@firebase/rules-unit-testing';
-import { collection, doc, getDocs, query, setDoc, where } from 'firebase/firestore';
-import { cleanupRulesTestEnvironment, clearRuleTestData, initializeRulesTestEnvironment, rulesEnvironment, staffContext, unauthenticatedContext } from './helpers';
+import { collection, doc, getDocs, query, setDoc, where, type Firestore } from 'firebase/firestore';
+import { cleanupRulesTestEnvironment, clearRuleTestData, GUEST_UIDS, guestContext, initializeRulesTestEnvironment, rulesEnvironment, staffContext, unauthenticatedContext } from './helpers';
+import { getPublicRoomsQuery } from '../../lib/db';
 
 const departmentCollections: { name: string; allowedDepartments: ('hotel' | 'lounge')[] }[] = [
   { name: 'rooms', allowedDepartments: ['hotel'] },
@@ -22,6 +23,12 @@ describe('pilot department collection query boundaries', () => {
     });
   });
   afterAll(async () => { await cleanupRulesTestEnvironment(); });
+
+  it('allows the guest portal room query and rejects a query missing its hotel constraint', async () => {
+    const db = guestContext(GUEST_UIDS.first).firestore();
+    await assertSucceeds(getDocs(getPublicRoomsQuery(db as unknown as Firestore)));
+    await assertFails(getDocs(query(collection(db, 'rooms'), where('status', '==', 'available'))));
+  });
 
   it.each(departmentCollections)('$name has a constrained hotel read and denies lounge reads', async ({ name, allowedDepartments }) => {
     const db = (await staffContext('hotel_staff')).firestore();
